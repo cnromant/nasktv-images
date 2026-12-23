@@ -1,0 +1,79 @@
+name: Build & Export Images
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: backend
+            context: .
+            dockerfile: packages/backend/Dockerfile
+          - name: separator
+            context: packages/separator
+            dockerfile: packages/separator/Dockerfile
+          - name: downloader
+            context: packages/downloader
+            dockerfile: packages/downloader/Dockerfile
+          - name: web
+            context: .
+            dockerfile: packages/web/Dockerfile
+    steps:
+      - name: Checkout upstream source (v0.5.0)
+        uses: actions/checkout@v4
+        with:
+          repository: fengmuxi/NAS-KTV
+          ref: v0.5.0
+
+      - name: Sync version
+        run: node scripts/set-version.mjs
+
+      - name: Build image
+        run: |
+          docker build \
+            -f ${{ matrix.dockerfile }} \
+            -t nasktv-${{ matrix.name }}:v0.5.0 \
+            ${{ matrix.context }}
+
+      - name: Export image
+        run: |
+          docker save nasktv-${{ matrix.name }}:v0.5.0 | gzip > nasktv-${{ matrix.name }}-v0.5.0-amd64.tar.gz
+          ls -lh nasktv-*.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nasktv-${{ matrix.name }}
+          path: nasktv-${{ matrix.name }}-v0.5.0-amd64.tar.gz
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: images-v0.5.0
+          name: "NAS-KTV Docker 镜像包 v0.5.0 (amd64)"
+          body: |
+            NAS-KTV v0.5.0 四个服务的 Docker 镜像导出文件（linux/amd64）。
+
+            用法：下载全部 4 个 tar.gz 到 NAS 同一目录，依次
+            `docker load -i <文件>`，再用配套的 docker-compose.yml 启动。
+          files: dist/*.tar.gz
