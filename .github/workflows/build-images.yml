@@ -67,6 +67,79 @@ jobs:
           print('backend Dockerfile patched OK')
           EOF
 
+      # ==========================================================
+      # 修复官方源码的 ESM 兼容 bug（实测官方镜像从未成功运行过）：
+      #  tsx 运行器解析 ESM-only 包 file-type 时用了 CJS 条件，
+      #  而 file-type v19 的 exports 无 require 条目 →
+      #  ERR_PACKAGE_PATH_NOT_EXPORTED，backend 启动即崩。
+      #  修复（3 处，见下方两个步骤）：
+      #  1) id3.ts 改用动态 import 懒加载 music-metadata（其
+      #     loadMusicMetadata 辅助在 tsx 下拿不到）
+      #  2) Dockerfile 构建内对 file-type 的 exports 补 require 条目
+      #    （Node 20.19+ 原生支持 require(esm)，可正常加载）
+      #  3) 对 music-metadata 的 exports 去掉与 require 并存的 import
+      #     条目，确保 CJS 解析命中正确入口
+      # ==========================================================
+      - name: Patch backend source (ESM compatibility)
+        if: matrix.name == 'backend'
+        run: |
+          python3 - <<'EOF'
+          import json
+
+          # 1) id3.ts：改为动态 import 懒加载
+          f = 'packages/backend/src/services/id3.ts'
+          s = open(f, encoding='utf-8').read()
+          old_import = "import { loadMusicMetadata } from 'music-metadata';"
+          assert old_import in s, 'id3.ts import line not found - upstream changed'
+          s = s.replace(old_import,
+              "// music-metadata 为 ESM-only 包，且其 loadMusicMetadata 辅助在 tsx 下不可用，改为动态 import 懒加载")
+          old_decl = 'let musicMetadataModule: Awaited<ReturnType<typeof loadMusicMetadata>> | null = null;'
+          assert old_decl in s, 'id3.ts decl line not found - upstream changed'
+          s = s.replace(old_decl, 'let musicMetadataModule: any = null;')
+          old_call = 'musicMetadataModule = await loadMusicMetadata();'
+          assert old_call in s, 'id3.ts call line not found - upstream changed'
+          s = s.replace(old_call, "musicMetadataModule = await import('music-metadata');")
+          open(f, 'w', encoding='utf-8', newline='\n').write(s)
+          print('id3.ts patched OK')
+
+          # 2) package.json：锁定 tsx 到已验证可用的版本
+          g = json.load(open('package.json', encoding='utf-8'))
+          g.setdefault('pnpm', {}).setdefault('overrides', {})['tsx'] = '4.23.16'
+          json.dump(g, open('package.json', 'w', encoding='utf-8'), indent=2, ensure_ascii=False)
+          print('package.json overrides patched OK')
+          EOF
+
+      - name: Patch backend Dockerfile (ESM exports fix inside image build)
+        if: matrix.name == 'backend'
+        run: |
+          python3 - <<'EOF'
+          p = 'packages/backend/Dockerfile'
+          s = open(p, encoding='utf-8').read()
+          # overrides 改动了依赖解析，两次安装都需放开 lockfile 冻结
+          old_deps = 'RUN pnpm install --frozen-lockfile --filter @nasktv/backend...'
+          new_deps = ('RUN pnpm install --no-frozen-lockfile --filter @nasktv/backend...\n'
+                      'RUN node -e "const fs=require(\\"fs\\");const g=\\"node_modules/.pnpm\\";'
+                      'const fix=(pre,name,fn)=>{for(const d of fs.readdirSync(g)){if(!d.startsWith(pre))continue;'
+                      'const f=g+\\"/\\"+d+\\"/node_modules/\\"+name+\\"/package.json\\";if(!fs.existsSync(f))continue;'
+                      'const p=JSON.parse(fs.readFileSync(f,\\"utf8\\"));fn(p.exports);fs.writeFileSync(f,JSON.stringify(p));}};'
+                      'fix(\\"file-type@\\",\\"file-type\\",e=>{const w=x=>{for(const k of Object.keys(x||{})){const v=x[k];'
+                      'if(typeof v===\\"string\\")continue;if(v&&typeof v===\\"object\\"){if(v.import&&!v.require)v.require=v.import;w(v);}}};w(e);});'
+                      'fix(\\"music-metadata@\\",\\"music-metadata\\",e=>{const w=x=>{for(const k of Object.keys(x||{})){const v=x[k];'
+                      'if(!v||typeof v!==\\"object\\")continue;if(v.import&&v.require)delete v.import;w(v);}};w(e);});'
+                      'console.log(\\"patched exports OK\\");"')
+          assert old_deps in s, 'deps install line not found - upstream Dockerfile changed'
+          s = s.replace(old_deps, new_deps)
+          old_prod = 'RUN pnpm install --frozen-lockfile --prod --filter @nasktv/backend...'
+          assert old_prod in s, 'prod-deps install line not found - upstream Dockerfile changed'
+          # 最终运行镜像使用 prod-deps 的 node_modules，两个阶段都必须打补丁
+          js_only = new_deps.split('\n', 1)[1]
+          new_prod = 'RUN pnpm install --no-frozen-lockfile --prod --filter @nasktv/backend...\n' + js_only
+          s = s.replace(old_prod, new_prod)
+          assert s.count('patched exports OK') == 2, 'expected js patch line in both stages'
+          open(p, 'w', encoding='utf-8', newline='\n').write(s)
+          print('backend Dockerfile ESM fix patched OK (both stages)')
+          EOF
+
       - name: Build image
         run: |
           docker build \
