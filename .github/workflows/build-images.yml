@@ -37,6 +37,36 @@ jobs:
       - name: Sync version
         run: node scripts/set-version.mjs
 
+      # ==========================================================
+      # 修复官方 backend Dockerfile 的运行时 bug（仅 backend 需要）：
+      #  实测 pnpm workspace 的 --prod 安装后，根 node_modules/.bin 为空，
+      #  tsx 实际位于 packages/backend/node_modules/.bin/tsx；
+      #  且官方最终镜像只复制根 node_modules，缺 backend/shared 各自的
+      #  依赖目录（express 等运行时依赖将无法解析）。
+      #  修复两处：
+      #  1) 最终镜像补齐 packages/backend/node_modules 与 packages/shared/node_modules
+      #  2) CMD 指向实际存在的 tsx 路径
+      # ==========================================================
+      - name: Patch backend Dockerfile (fix tsx path & module resolution)
+        if: matrix.name == 'backend'
+        run: |
+          python3 - <<'EOF'
+          p = 'packages/backend/Dockerfile'
+          s = open(p, encoding='utf-8').read()
+          old_copy = 'COPY --from=prod-deps --chown=nasktv:nasktv /app/node_modules ./node_modules'
+          new_copy = (old_copy + '\n'
+                      'COPY --from=prod-deps --chown=nasktv:nasktv /app/packages/backend/node_modules ./packages/backend/node_modules\n'
+                      'COPY --from=prod-deps --chown=nasktv:nasktv /app/packages/shared/node_modules ./packages/shared/node_modules')
+          assert old_copy in s, 'COPY line not found - upstream Dockerfile changed'
+          s = s.replace(old_copy, new_copy)
+          old_cmd = 'CMD ["node_modules/.bin/tsx", "packages/backend/src/index.ts"]'
+          new_cmd = 'CMD ["packages/backend/node_modules/.bin/tsx", "packages/backend/src/index.ts"]'
+          assert old_cmd in s, 'CMD line not found - upstream Dockerfile changed'
+          s = s.replace(old_cmd, new_cmd)
+          open(p, 'w', encoding='utf-8', newline='\n').write(s)
+          print('backend Dockerfile patched OK')
+          EOF
+
       - name: Build image
         run: |
           docker build \
