@@ -72,8 +72,8 @@ jobs:
                   applicationId 'com.nasktv.tv'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '1.1'
               }
               buildTypes {
                   release {
@@ -184,7 +184,48 @@ jobs:
                   s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                   webView.setFocusable(true);
                   webView.setFocusableInTouchMode(true);
-                  webView.setWebViewClient(new WebViewClient());
+                  // v1.1 诊断版：拦截一切跳离服务器的页面跳转并显示目标地址，
+                  // 页面加载完成后显示最终落地的 URL，加载出错时显示错误详情。
+                  // 用于定位"电视端被跳转到飞牛登录页"的元凶。
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                          String server = getSharedPreferences("nasktvtv", MODE_PRIVATE)
+                                  .getString("server_url", "");
+                          if (url != null && url.startsWith("http") && !server.isEmpty()) {
+                              try {
+                                  java.net.URI target = new java.net.URI(url);
+                                  java.net.URI base = new java.net.URI(server);
+                                  boolean sameServer = target.getHost() != null
+                                          && target.getHost().equals(base.getHost())
+                                          && target.getPort() == base.getPort();
+                                  if (!sameServer) {
+                                      Toast.makeText(TvMainActivity.this,
+                                              "检测到跳转(已拦截): " + url,
+                                              Toast.LENGTH_LONG).show();
+                                      return true;
+                                  }
+                              } catch (Exception e) {
+                                  // 解析失败则放行，按原行为处理
+                              }
+                          }
+                          return false;
+                      }
+
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          Toast.makeText(TvMainActivity.this,
+                                  "当前页面: " + url, Toast.LENGTH_LONG).show();
+                      }
+
+                      @Override
+                      public void onReceivedError(WebView view, int errorCode,
+                                                  String description, String failingUrl) {
+                          Toast.makeText(TvMainActivity.this,
+                                  "加载出错: " + description + " @ " + failingUrl,
+                                  Toast.LENGTH_LONG).show();
+                      }
+                  });
                   webView.setWebChromeClient(new WebChromeClient());
               }
 
@@ -396,20 +437,23 @@ jobs:
 
       - name: 整理 APK 文件
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk NAS-KTV-TV-v1.0.apk
-          ls -la NAS-KTV-TV-v1.0.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk NAS-KTV-TV-v1.1.apk
+          ls -la NAS-KTV-TV-v1.1.apk
 
       - name: 发布 APK 到 Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: apk-tv-v1.0
-          name: NAS-KTV 安卓电视版 v1.0
+          tag_name: apk-tv-v1.1
+          name: NAS-KTV 安卓电视版 v1.1（跳转诊断版）
           body: |
-            NAS-KTV 电视大屏客户端（大屏界面封装，替代电视浏览器）。
+            NAS-KTV 电视大屏客户端 v1.1：新增跳转拦截与地址诊断。
 
             使用方法：
-            1. 下载 APK 安装到电视/电视盒子（U盘或局域网推送，允许安装未知来源应用）
-            2. 电视与 NAS 连接同一局域网
-            3. 打开 APP，用遥控器填服务器地址，如 http://192.168.1.100:8080
-            4. 首次连接后到管理后台「设备管理」授权本机，授权后屏幕显示点歌授权码
-          files: NAS-KTV-TV-v1.0.apk
+            1. 下载 APK 安装到电视/电视盒子（覆盖安装即可，无需卸载）
+            2. 打开 APP，用遥控器填服务器地址，如 http://192.168.10.20:8080/tv/
+            3. 连接过程中屏幕下方会弹出提示条：
+               - 「当前页面: ...」= 实际加载到的地址
+               - 「检测到跳转(已拦截): ...」= 有页面试图跳去别的地址（元凶）
+               - 「加载出错: ...」= 网络加载失败详情
+            4. 把弹出的提示拍照发回，即可定位电视端被跳转到飞牛登录页的原因
+          files: NAS-KTV-TV-v1.1.apk
