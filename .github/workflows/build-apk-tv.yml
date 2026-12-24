@@ -1,0 +1,415 @@
+name: Build Android TV APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-apk-tv.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 设置 Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: 生成安卓 TV 项目源码
+        run: |
+          mkdir -p android/app/src/main/java/com/nasktv/tv
+          mkdir -p android/app/src/main/res/layout
+          mkdir -p android/app/src/main/res/values
+          mkdir -p android/app/src/main/res/drawable
+          mkdir -p android/app/src/main/res/mipmap-anydpi-v26
+
+          cat > android/settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'NAS-KTV-TV'
+          include ':app'
+          EOF
+
+          cat > android/build.gradle << 'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > android/gradle.properties << 'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          EOF
+
+          cat > android/app/build.gradle << 'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.nasktv.tv'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.nasktv.tv'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > android/app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:banner="@drawable/tv_banner"
+                  android:usesCleartextTraffic="true"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".TvMainActivity"
+                      android:exported="true"
+                      android:screenOrientation="landscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > android/app/src/main/java/com/nasktv/tv/TvMainActivity.java << 'EOF'
+          package com.nasktv.tv;
+
+          import android.annotation.SuppressLint;
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          public class TvMainActivity extends Activity {
+
+              private WebView webView;
+              private LinearLayout startScreen;
+              private EditText addressInput;
+
+              @SuppressLint("SetJavaScriptEnabled")
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  setContentView(R.layout.activity_tv_main);
+
+                  webView = findViewById(R.id.webview);
+                  startScreen = findViewById(R.id.start_screen);
+                  addressInput = findViewById(R.id.address_input);
+                  Button goButton = findViewById(R.id.go_button);
+
+                  SharedPreferences prefs = getSharedPreferences("nasktvtv", MODE_PRIVATE);
+                  String saved = prefs.getString("server_url", "");
+                  if (!saved.isEmpty()) {
+                      addressInput.setText(saved);
+                      // 有历史地址时自动连接，遥控器按 OK 可回到本页修改
+                      connect();
+                  } else {
+                      addressInput.requestFocus();
+                  }
+
+                  setupWebView();
+
+                  goButton.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          connect();
+                      }
+                  });
+              }
+
+              private void setupWebView() {
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setAllowFileAccess(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                  webView.setFocusable(true);
+                  webView.setFocusableInTouchMode(true);
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebChromeClient(new WebChromeClient());
+              }
+
+              private void connect() {
+                  String url = addressInput.getText().toString().trim();
+                  if (url.isEmpty()) {
+                      Toast.makeText(this, "请先填写服务器地址", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                      url = "http://" + url;
+                  }
+                  getSharedPreferences("nasktvtv", MODE_PRIVATE).edit().putString("server_url", url).apply();
+                  startScreen.setVisibility(View.GONE);
+                  webView.setVisibility(View.VISIBLE);
+                  webView.requestFocus();
+                  webView.loadUrl(url);
+              }
+
+              // 遥控器返回键：网页内先回退，长按返回回到地址设置页
+              @Override
+              public void onBackPressed() {
+                  if (webView.getVisibility() == View.VISIBLE && webView.canGoBack()) {
+                      webView.goBack();
+                  } else if (webView.getVisibility() == View.VISIBLE) {
+                      startScreen.setVisibility(View.VISIBLE);
+                      webView.setVisibility(View.GONE);
+                      addressInput.requestFocus();
+                  } else {
+                      super.onBackPressed();
+                    }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (webView != null) {
+                      webView.destroy();
+                  }
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+          cat > android/app/src/main/res/layout/activity_tv_main.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical">
+
+              <LinearLayout
+                  android:id="@+id/start_screen"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="@color/bg"
+                  android:gravity="center"
+                  android:orientation="vertical"
+                  android:padding="64dp">
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="@string/app_name"
+                      android:textColor="@color/accent"
+                      android:textSize="56sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="@string/subtitle"
+                      android:textColor="@color/text_dim"
+                      android:textSize="20sp" />
+
+                  <EditText
+                      android:id="@+id/address_input"
+                      android:layout_width="600dp"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="40dp"
+                      android:hint="@string/address_hint"
+                      android:importantForAutofill="no"
+                      android:inputType="textUri"
+                      android:singleLine="true"
+                      android:textColor="@color/text"
+                      android:textColorHint="@color/text_dim"
+                      android:textSize="18sp" />
+
+                  <Button
+                      android:id="@+id/go_button"
+                      android:layout_width="600dp"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:backgroundTint="@color/accent"
+                      android:text="@string/go"
+                      android:textColor="@android:color/white"
+                      android:textSize="18sp" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="24dp"
+                      android:text="@string/tv_tip"
+                      android:textColor="@color/text_dim"
+                      android:textSize="14sp" />
+              </LinearLayout>
+
+              <WebView
+                  android:id="@+id/webview"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:visibility="gone" />
+          </LinearLayout>
+          EOF
+
+          cat > android/app/src/main/res/values/strings.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">NAS-KTV 大屏版</string>
+              <string name="subtitle">电视大屏点歌系统 · 连接 NAS 后台</string>
+              <string name="address_hint">服务器地址，如 http://192.168.10.20:8080</string>
+              <string name="go">连接大屏</string>
+              <string name="tv_tip">用遥控器输入地址并按 OK 连接 · 首次连接后需在管理后台「设备管理」中授权本机</string>
+          </resources>
+          EOF
+
+          cat > android/app/src/main/res/values/colors.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#14141F</color>
+              <color name="accent">#E94560</color>
+              <color name="text">#FFFFFF</color>
+              <color name="text_dim">#8888A0</color>
+              <color name="icon_bg">#14141F</color>
+          </resources>
+          EOF
+
+          cat > android/app/src/main/res/values/themes.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > android/app/src/main/res/drawable/ic_launcher_fg.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#E94560"
+                  android:pathData="M30,34 h48 a4,4 0 0 1 4,4 v30 a4,4 0 0 1 -4,4 h-18 l4,8 h-24 l4,-8 h-18 a4,4 0 0 1 -4,-4 v-30 a4,4 0 0 1 4,-4 z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M54,42 a8,8 0 0 1 8,8 v6 a8,8 0 0 1 -16,0 v-6 a8,8 0 0 1 8,-8 z" />
+          </vector>
+          EOF
+
+          cat > android/app/src/main/res/drawable/tv_banner.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="320dp"
+              android:height="180dp"
+              android:viewportWidth="320"
+              android:viewportHeight="180">
+              <path
+                  android:fillColor="#14141F"
+                  android:pathData="M0,0 h320 v180 h-320 z" />
+              <path
+                  android:fillColor="#E94560"
+                  android:pathData="M110,60 h100 a6,6 0 0 1 6,6 v46 a6,6 0 0 1 -6,6 h-34 l6,14 h-14 l-6,-14 h-4 l-6,14 h-14 l6,-14 h-34 a6,6 0 0 1 -6,-6 v-46 a6,6 0 0 1 6,-6 z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M160,70 a9,9 0 0 1 9,9 v10 a9,9 0 0 1 -18,0 v-10 a9,9 0 0 1 9,-9 z" />
+          </vector>
+          EOF
+
+          cat > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_fg" />
+          </adaptive-icon>
+          EOF
+
+          cat > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_fg" />
+          </adaptive-icon>
+          EOF
+
+          echo "=== 项目文件清单 ==="
+          find android -type f | sort
+          echo "=== 文件数: $(find android -type f | wc -l) ==="
+
+      - name: 接受 Android SDK 许可
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: 构建 APK
+        run: gradle -p android assembleDebug --no-daemon
+
+      - name: 整理 APK 文件
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk NAS-KTV-TV-v1.0.apk
+          ls -la NAS-KTV-TV-v1.0.apk
+
+      - name: 发布 APK 到 Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-tv-v1.0
+          name: NAS-KTV 安卓电视版 v1.0
+          body: |
+            NAS-KTV 电视大屏客户端（大屏界面封装，替代电视浏览器）。
+
+            使用方法：
+            1. 下载 APK 安装到电视/电视盒子（U盘或局域网推送，允许安装未知来源应用）
+            2. 电视与 NAS 连接同一局域网
+            3. 打开 APP，用遥控器填服务器地址，如 http://192.168.1.100:8080
+            4. 首次连接后到管理后台「设备管理」授权本机，授权后屏幕显示点歌授权码
+          files: NAS-KTV-TV-v1.0.apk
