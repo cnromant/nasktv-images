@@ -234,43 +234,35 @@ jobs:
 
           anchor_state = "  const qrText =\n    h5Base && joinTicket\n      ? `${h5Base.replace(/\\/+$/, '')}/join?authorizationCode=${joinTicket.authorizationCode}`\n      : '';"
           assert anchor_state in s, 'qrText anchor not found - upstream changed'
-          qr_state = anchor_state + """
+          # 注意：多行内容一律用 \n 转义的单行字符串，避免低缩进行截断 YAML 的 run: | 块
+          qr_add = (
+              "\n"
+              "  // 二维码面板：显示 15 秒后自动隐藏，按遥控器「菜单」键（Menu/ContextMenu）随时呼出\n"
+              "  const [qrVisible, setQrVisible] = useState(true);\n"
+              "  const qrHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);\n"
+              "  const showQrTemporarily = useCallback(() => {\n"
+              "    setQrVisible(true);\n"
+              "    if (qrHideTimerRef.current) clearTimeout(qrHideTimerRef.current);\n"
+              "    qrHideTimerRef.current = setTimeout(() => setQrVisible(false), 15000);\n"
+              "  }, []);\n"
+              "  // 授权码首次生成或轮换时自动展示一次\n"
+              "  useEffect(() => {\n"
+              "    if (!qrText) return;\n"
+              "    showQrTemporarily();\n"
+              "    return () => {\n"
+              "      if (qrHideTimerRef.current) {\n"
+              "        clearTimeout(qrHideTimerRef.current);\n"
+              "        qrHideTimerRef.current = null;\n"
+              "      }\n"
+              "    };\n"
+              "  }, [qrText, showQrTemporarily]);"
+          )
+          s = s.replace(anchor_state, anchor_state + qr_add)
 
-  // 二维码面板：显示 15 秒后自动隐藏，按遥控器「菜单」键（Menu/ContextMenu）随时呼出
-  const [qrVisible, setQrVisible] = useState(true);
-  const qrHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showQrTemporarily = useCallback(() => {
-    setQrVisible(true);
-    if (qrHideTimerRef.current) clearTimeout(qrHideTimerRef.current);
-    qrHideTimerRef.current = setTimeout(() => setQrVisible(false), 15000);
-  }, []);
-  // 授权码首次生成或轮换时自动展示一次
-  useEffect(() => {
-    if (!qrText) return;
-    showQrTemporarily();
-    return () => {
-      if (qrHideTimerRef.current) {
-        clearTimeout(qrHideTimerRef.current);
-        qrHideTimerRef.current = null;
-      }
-    };
-  }, [qrText, showQrTemporarily]);"""
-          s = s.replace(anchor_state, qr_state)
-
-          anchor_key = """        case 'Home':
-        case 'BrowserHome': {
-          e.preventDefault();
-          navigate('/browse');
-          break;
-        }"""
+          anchor_key = "        case 'Home':\n        case 'BrowserHome': {\n          e.preventDefault();\n          navigate('/browse');\n          break;\n        }"
           assert anchor_key in s, 'key anchor not found - upstream changed'
-          s = s.replace(anchor_key, anchor_key + """
-        case 'Menu':
-        case 'ContextMenu': {
-          e.preventDefault();
-          showQrTemporarily();
-          break;
-        }""")
+          key_add = "\n        case 'Menu':\n        case 'ContextMenu': {\n          e.preventDefault();\n          showQrTemporarily();\n          break;\n        }"
+          s = s.replace(anchor_key, anchor_key + key_add)
 
           old_deps = '  }, [vocalMode, duration, switchVocalMode, seek, handleSkip, navigate]);'
           assert old_deps in s, 'deps anchor not found - upstream changed'
@@ -278,24 +270,29 @@ jobs:
 
           old_render = '      {/* 二维码 */}\n      {qrBadge}'
           assert old_render in s, 'main qrBadge render not found - upstream changed'
-          s = s.replace(old_render, """      {/* 二维码 */}
-      {qrVisible && qrBadge}
-      {!qrVisible && qrText && (
-        <p className="fixed bottom-lg right-2xl z-40 text-xs text-ink-3" style={{ opacity: 0.45 }}>
-          按遥控器「菜单」键显示扫码二维码
-        </p>
-      )}""")
+          render_new = (
+              '      {/* 二维码 */}\n'
+              '      {qrVisible && qrBadge}\n'
+              '      {!qrVisible && qrText && (\n'
+              '        <p className="fixed bottom-lg right-2xl z-40 text-xs text-ink-3" style={{ opacity: 0.45 }}>\n'
+              '          按遥控器「菜单」键显示扫码二维码\n'
+              '        </p>\n'
+              '      )}'
+          )
+          s = s.replace(old_render, render_new)
 
           old_render2 = '\n        {qrBadge}\n'
           assert old_render2 in s, 'idle qrBadge render not found - upstream changed'
-          s = s.replace(old_render2, """
-        {qrVisible && qrBadge}
-        {!qrVisible && qrText && (
-          <p className="text-ink-3 text-xs" style={{ marginTop: '12px', opacity: 0.45 }}>
-            按遥控器「菜单」键显示扫码二维码
-          </p>
-        )}
-""")
+          render2_new = (
+              '\n'
+              '        {qrVisible && qrBadge}\n'
+              '        {!qrVisible && qrText && (\n'
+              '          <p className="text-ink-3 text-xs" style={{ marginTop: \'12px\', opacity: 0.45 }}>\n'
+              '            按遥控器「菜单」键显示扫码二维码\n'
+              '          </p>\n'
+              '        )}\n'
+          )
+          s = s.replace(old_render2, render2_new)
 
           open(f, 'w', encoding='utf-8', newline='\n').write(s)
           print('NowPlaying QR auto-hide patched OK')
