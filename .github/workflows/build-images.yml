@@ -347,8 +347,8 @@ jobs:
           f = 'packages/tv-app/src/pages/NowPlaying.tsx'
           s = open(f, encoding='utf-8').read()
 
-          anchor_css = "    rgb(0,1,2) 100%\n  );\n}\n\n/* MV 视频层 */"
-          assert anchor_css in s, 'css anchor not found - upstream changed'
+          anchor_css = "}\n\n/* MV 视频层 */"
+          assert s.count(anchor_css) == 1, 'css anchor not found or not unique - upstream changed'
           css_add = (
               "/* 动态背景轮播（音频模式） */\n"
               ".np-bg-slideshow {\n"
@@ -380,7 +380,8 @@ jobs:
               "}\n"
               "\n"
           )
-          s = s.replace(anchor_css, css_add + anchor_css)
+          s = s.replace(anchor_css, "}\n\n" + css_add + "/* MV 视频层 */")
+          assert "rgb(0,1,2) 100%" in s, 'np-root css got corrupted'
 
           anchor_state = "  const isVideo = currentItem?.fileType === 'video';\n"
           assert anchor_state in s, 'isVideo anchor not found - upstream changed'
