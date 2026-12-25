@@ -217,6 +217,90 @@ jobs:
           print('web Dockerfile patched OK')
           EOF
 
+      # ==========================================================
+      # 大屏二维码面板优化：
+      #  官方 NowPlaying 页的扫码面板（手机扫码点歌 + 扫码配置 TV）只要
+      #  授权码存在就常驻右上角，看 MV/歌词时碍眼。
+      #  改为：显示 15 秒后自动隐藏；按遥控器「菜单」键（Menu/ContextMenu）
+      #  随时呼出再显示 15 秒；授权码生成/轮换时自动展示一次；
+      #  隐藏期间在角落显示一行低透明度提示。
+      # ==========================================================
+      - name: Patch tv-app NowPlaying (auto-hide QR badge)
+        if: matrix.name == 'web'
+        run: |
+          python3 - <<'EOF'
+          f = 'packages/tv-app/src/pages/NowPlaying.tsx'
+          s = open(f, encoding='utf-8').read()
+
+          anchor_state = "  const qrText =\n    h5Base && joinTicket\n      ? `${h5Base.replace(/\\/+$/, '')}/join?authorizationCode=${joinTicket.authorizationCode}`\n      : '';"
+          assert anchor_state in s, 'qrText anchor not found - upstream changed'
+          qr_state = anchor_state + """
+
+  // 二维码面板：显示 15 秒后自动隐藏，按遥控器「菜单」键（Menu/ContextMenu）随时呼出
+  const [qrVisible, setQrVisible] = useState(true);
+  const qrHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showQrTemporarily = useCallback(() => {
+    setQrVisible(true);
+    if (qrHideTimerRef.current) clearTimeout(qrHideTimerRef.current);
+    qrHideTimerRef.current = setTimeout(() => setQrVisible(false), 15000);
+  }, []);
+  // 授权码首次生成或轮换时自动展示一次
+  useEffect(() => {
+    if (!qrText) return;
+    showQrTemporarily();
+    return () => {
+      if (qrHideTimerRef.current) {
+        clearTimeout(qrHideTimerRef.current);
+        qrHideTimerRef.current = null;
+      }
+    };
+  }, [qrText, showQrTemporarily]);"""
+          s = s.replace(anchor_state, qr_state)
+
+          anchor_key = """        case 'Home':
+        case 'BrowserHome': {
+          e.preventDefault();
+          navigate('/browse');
+          break;
+        }"""
+          assert anchor_key in s, 'key anchor not found - upstream changed'
+          s = s.replace(anchor_key, anchor_key + """
+        case 'Menu':
+        case 'ContextMenu': {
+          e.preventDefault();
+          showQrTemporarily();
+          break;
+        }""")
+
+          old_deps = '  }, [vocalMode, duration, switchVocalMode, seek, handleSkip, navigate]);'
+          assert old_deps in s, 'deps anchor not found - upstream changed'
+          s = s.replace(old_deps, '  }, [vocalMode, duration, switchVocalMode, seek, handleSkip, navigate, showQrTemporarily]);')
+
+          old_render = '      {/* 二维码 */}\n      {qrBadge}'
+          assert old_render in s, 'main qrBadge render not found - upstream changed'
+          s = s.replace(old_render, """      {/* 二维码 */}
+      {qrVisible && qrBadge}
+      {!qrVisible && qrText && (
+        <p className="fixed bottom-lg right-2xl z-40 text-xs text-ink-3" style={{ opacity: 0.45 }}>
+          按遥控器「菜单」键显示扫码二维码
+        </p>
+      )}""")
+
+          old_render2 = '\n        {qrBadge}\n'
+          assert old_render2 in s, 'idle qrBadge render not found - upstream changed'
+          s = s.replace(old_render2, """
+        {qrVisible && qrBadge}
+        {!qrVisible && qrText && (
+          <p className="text-ink-3 text-xs" style={{ marginTop: '12px', opacity: 0.45 }}>
+            按遥控器「菜单」键显示扫码二维码
+          </p>
+        )}
+""")
+
+          open(f, 'w', encoding='utf-8', newline='\n').write(s)
+          print('NowPlaying QR auto-hide patched OK')
+          EOF
+
       - name: Build image
         run: |
           docker build \
