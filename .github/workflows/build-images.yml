@@ -294,6 +294,19 @@ jobs:
           )
           s = s.replace(old_render2, render2_new)
 
+          # 歌曲信息卡片：移除「点歌 · 昵称」署名行（与歌词/标题重叠遮挡画面）
+          old_req = (
+              '            {currentItem.nickname && (\n'
+              '              <p className="np-song-requester">\n'
+              '                <UserRound className="np-song-requester-icon" aria-hidden="true" />\n'
+              '                点歌 · {currentItem.nickname}\n'
+              '              </p>\n'
+              '            )}\n'
+          )
+          assert old_req in s, 'requester block not found - upstream changed'
+          s = s.replace(old_req, '')
+          print('requester line removed OK')
+
           open(f, 'w', encoding='utf-8', newline='\n').write(s)
           print('NowPlaying QR auto-hide patched OK')
           EOF
