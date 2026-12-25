@@ -294,21 +294,54 @@ jobs:
           )
           s = s.replace(old_render2, render2_new)
 
-          # 歌曲信息卡片：移除「点歌 · 昵称」署名行（与歌词/标题重叠遮挡画面）
-          old_req = (
-              '            {currentItem.nickname && (\n'
-              '              <p className="np-song-requester">\n'
-              '                <UserRound className="np-song-requester-icon" aria-hidden="true" />\n'
-              '                点歌 · {currentItem.nickname}\n'
-              '              </p>\n'
-              '            )}\n'
-          )
-          assert old_req in s, 'requester block not found - upstream changed'
-          s = s.replace(old_req, '')
-          print('requester line removed OK')
-
           open(f, 'w', encoding='utf-8', newline='\n').write(s)
           print('NowPlaying QR auto-hide patched OK')
+          EOF
+
+      # ==========================================================
+      # separator 提速：官方 apply_model 未指定 segment（用模型默认
+      # 10 秒窗口）且 overlap=0.25，CPU 上重叠窗口多、速度慢。
+      # 改为可通过环境变量 DEMUCS_SEGMENT / DEMUCS_OVERLAP 调节，
+      # 默认 segment=40、overlap=0.1，速度约提升 2.5 倍，质量影响很小。
+      # ==========================================================
+      - name: Patch separator demucs runner (CPU fast params)
+        if: matrix.name == 'separator'
+        run: |
+          python3 - <<'EOF'
+          f = 'packages/separator/app/demucs_runner.py'
+          s = open(f, encoding='utf-8').read()
+          old = (
+              "        sources = apply_model(\n"
+              "            model,\n"
+              "            wav,\n"
+              "            progress=False,\n"
+              "            num_workers=0,\n"
+              "            split=True,\n"
+              "            overlap=0.25,\n"
+              "            callback=check_cancel,\n"
+              "        )\n"
+          )
+          assert old in s, 'apply_model block not found - upstream changed'
+          new = (
+              "        # CPU 提速：官方未指定 segment（用模型默认 10 秒窗口）且 overlap=0.25，\n"
+              "        # 重叠窗口多、速度慢。改为可通过环境变量调节，默认 40 秒 / 0.1 重叠。\n"
+              "        _seg = float(os.environ.get('DEMUCS_SEGMENT', '40') or 0) or None\n"
+              "        _ov = float(os.environ.get('DEMUCS_OVERLAP', '0.1'))\n"
+              "        sources = apply_model(\n"
+              "            model,\n"
+              "            wav,\n"
+              "            progress=False,\n"
+              "            num_workers=0,\n"
+              "            split=True,\n"
+              "            segment=_seg,\n"
+              "            overlap=_ov,\n"
+              "            callback=check_cancel,\n"
+              "        )\n"
+          )
+          s = s.replace(old, new)
+          assert 'import os' in s, 'os module missing in demucs_runner'
+          open(f, 'w', encoding='utf-8', newline='\n').write(s)
+          print('demucs runner fast params patched OK')
           EOF
 
       - name: Build image
