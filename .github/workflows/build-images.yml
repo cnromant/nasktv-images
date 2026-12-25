@@ -299,6 +299,149 @@ jobs:
           EOF
 
       # ==========================================================
+      # 大屏播放页动态背景：构建时下载一批免费授权图片（picsum.photos，
+      # Unsplash 授权照片库）打包进镜像，运行不依赖外网；
+      # 音频模式随机顺序轮播（30 秒/张，2.5 秒淡入淡出 + 缓慢放大），
+      # 图片上压暗罩保证文字可读；MV 模式视频即背景，不受影响。
+      # ==========================================================
+      - name: Download slideshow background images
+        if: matrix.name == 'web'
+        run: |
+          mkdir -p packages/tv-app/public/bg
+          ok=0
+          for i in $(seq -w 1 16); do
+            for try in 1 2 3; do
+              curl -sL --max-time 60 "https://picsum.photos/seed/nasktv-bg-$i/1920/1080.jpg" -o "packages/tv-app/public/bg/bg-$i.jpg"
+              S=$(stat -c %s "packages/tv-app/public/bg/bg-$i.jpg" 2>/dev/null || echo 0)
+              if [ "$S" -gt 20000 ]; then ok=$((ok+1)); break; fi
+              sleep 3
+            done
+          done
+          echo "downloaded: $ok"
+          python3 - <<'EOF'
+          import json, os
+          d = 'packages/tv-app/public/bg'
+          files = sorted(f for f in os.listdir(d) if f.endswith('.jpg') and os.path.getsize(os.path.join(d, f)) > 20000)
+          json.dump({'images': ['bg/' + f for f in files]}, open(os.path.join(d, 'manifest.json'), 'w'))
+          print('manifest:', len(files), 'images')
+          assert len(files) >= 10, 'too few background images downloaded'
+          EOF
+
+      - name: Patch tv-app NowPlaying (dynamic background slideshow)
+        if: matrix.name == 'web'
+        run: |
+          python3 - <<'EOF'
+          f = 'packages/tv-app/src/pages/NowPlaying.tsx'
+          s = open(f, encoding='utf-8').read()
+
+          anchor_css = "    rgb(0,1,2) 100%\n  );\n}\n\n/* MV 视频层 */"
+          assert anchor_css in s, 'css anchor not found - upstream changed'
+          css_add = (
+              "/* 动态背景轮播（音频模式） */\n"
+              ".np-bg-slideshow {\n"
+              "  position: absolute;\n"
+              "  top: 0; right: 0; bottom: 0; left: 0;\n"
+              "  z-index: 0;\n"
+              "  overflow: hidden;\n"
+              "}\n"
+              ".np-bg-slide {\n"
+              "  position: absolute;\n"
+              "  top: 0; right: 0; bottom: 0; left: 0;\n"
+              "  background-size: cover;\n"
+              "  background-position: center;\n"
+              "  opacity: 0;\n"
+              "  transition: opacity 2.5s ease;\n"
+              "  animation: np-bg-zoom 40s ease-in-out infinite alternate;\n"
+              "}\n"
+              ".np-bg-active { opacity: 1; }\n"
+              "@keyframes np-bg-zoom {\n"
+              "  from { transform: scale(1); }\n"
+              "  to { transform: scale(1.08); }\n"
+              "}\n"
+              "/* 背景压暗遮罩，保证文字可读 */\n"
+              ".np-bg-dim {\n"
+              "  position: absolute;\n"
+              "  top: 0; right: 0; bottom: 0; left: 0;\n"
+              "  z-index: 0;\n"
+              "  background: linear-gradient(180deg, rgba(0,2,5,0.55) 0%, rgba(2,5,17,0.45) 50%, rgba(0,1,2,0.65) 100%);\n"
+              "}\n"
+              "\n"
+          )
+          s = s.replace(anchor_css, css_add + anchor_css)
+
+          anchor_state = "  const isVideo = currentItem?.fileType === 'video';\n"
+          assert anchor_state in s, 'isVideo anchor not found - upstream changed'
+          bg_state = (
+              "\n"
+              "  // 动态背景：轮播内置背景图（仅音频模式；MV 模式视频即背景）。清单由构建时生成\n"
+              "  const [bgList, setBgList] = useState<string[]>([]);\n"
+              "  useEffect(() => {\n"
+              "    let alive = true;\n"
+              "    fetch('bg/manifest.json')\n"
+              "      .then((r) => (r.ok ? r.json() : { images: [] }))\n"
+              "      .then((d) => {\n"
+              "        if (alive && Array.isArray(d.images) && d.images.length > 0) {\n"
+              "          const arr = d.images.slice();\n"
+              "          for (let i = arr.length - 1; i > 0; i--) {\n"
+              "            const j = Math.floor(Math.random() * (i + 1));\n"
+              "            [arr[i], arr[j]] = [arr[j], arr[i]];\n"
+              "          }\n"
+              "          setBgList(arr);\n"
+              "        }\n"
+              "      })\n"
+              "      .catch(() => {});\n"
+              "    return () => { alive = false; };\n"
+              "  }, []);\n"
+              "  const [bgA, setBgA] = useState('');\n"
+              "  const [bgB, setBgB] = useState('');\n"
+              "  const [showA, setShowA] = useState(true);\n"
+              "  const showARef = useRef(true);\n"
+              "  const bgIdxRef = useRef(-1);\n"
+              "  useEffect(() => {\n"
+              "    if (isVideo || bgList.length === 0) return;\n"
+              "    bgIdxRef.current = 0;\n"
+              "    setBgA(bgList[0]);\n"
+              "    showARef.current = true;\n"
+              "    setShowA(true);\n"
+              "    const id = setInterval(() => {\n"
+              "      bgIdxRef.current = (bgIdxRef.current + 1) % bgList.length;\n"
+              "      const next = bgList[bgIdxRef.current];\n"
+              "      if (showARef.current) { setBgB(next); showARef.current = false; setShowA(false); }\n"
+              "      else { setBgA(next); showARef.current = true; setShowA(true); }\n"
+              "    }, 30000);\n"
+              "    return () => clearInterval(id);\n"
+              "  }, [isVideo, bgList]);\n"
+          )
+          s = s.replace(anchor_state, anchor_state + bg_state)
+
+          anchor_jsx = '    <div className="np-root">\n      <style>{css}</style>\n\n      {/* MV 视频层 */}'
+          assert anchor_jsx in s, 'jsx anchor not found - upstream changed'
+          jsx_add = (
+              "      {/* 动态背景轮播（仅音频模式；MV 模式视频即背景） */}\n"
+              "      {!isVideo && bgList.length > 0 && (\n"
+              "        <>\n"
+              "          <div className=\"np-bg-slideshow\" aria-hidden=\"true\">\n"
+              "            <div\n"
+              "              className={'np-bg-slide' + (showA ? ' np-bg-active' : '')}\n"
+              "              style={bgA ? { backgroundImage: `url(${bgA})` } : undefined}\n"
+              "            />\n"
+              "            <div\n"
+              "              className={'np-bg-slide' + (!showA ? ' np-bg-active' : '')}\n"
+              "              style={bgB ? { backgroundImage: `url(${bgB})` } : undefined}\n"
+              "            />\n"
+              "          </div>\n"
+              "          <div className=\"np-bg-dim\" aria-hidden=\"true\" />\n"
+              "        </>\n"
+              "      )}\n"
+              "\n"
+          )
+          s = s.replace(anchor_jsx, '    <div className="np-root">\n      <style>{css}</style>\n\n' + jsx_add + '      {/* MV 视频层 */}')
+
+          open(f, 'w', encoding='utf-8', newline='\n').write(s)
+          print('NowPlaying dynamic background patched OK')
+          EOF
+
+      # ==========================================================
       # separator 提速：官方 apply_model 未指定 segment（用模型默认
       # 10 秒窗口）且 overlap=0.25，CPU 上重叠窗口多、速度慢。
       # 改为可通过环境变量 DEMUCS_SEGMENT / DEMUCS_OVERLAP 调节，
