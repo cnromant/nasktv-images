@@ -995,6 +995,95 @@ jobs:
                   patch_admin_separation_page()
           EOF
 
+      - name: Patch admin-web separation status label & batch submit
+        if: matrix.name == 'web'
+        run: |
+          python3 - <<'EOF'
+          #!/usr/bin/env python3
+          """Patch NAS-KTV v0.5.0 admin-web Songs page UI issues:
+          1) separationStatus 'pending' should display as "排队中" instead of "未开始"
+          2) batch separation should be per-song resilient: partial success keeps queued
+             songs and reports submitted/rejected counts instead of failing the whole batch.
+          """
+          import sys
+
+          ROOT = sys.argv[1] if len(sys.argv) > 1 else '.'
+          f = ROOT + '/packages/admin-web/src/pages/Songs.tsx'
+          s = open(f, encoding='utf-8').read()
+
+          # 1) separationBadge: pending -> 排队中
+          old1 = (
+              "    case 'failed':\n"
+              "      return { variant: 'danger', label: '失败' };\n"
+              "    default:\n"
+              "      return { variant: 'neutral', label: '未开始' };\n"
+          )
+          new1 = (
+              "    case 'failed':\n"
+              "      return { variant: 'danger', label: '失败' };\n"
+              "    case 'pending':\n"
+              "      return { variant: 'neutral', label: '排队中' };\n"
+              "    default:\n"
+              "      return { variant: 'neutral', label: '未开始' };\n"
+          )
+          assert s.count(old1) == 1, 'separationBadge anchor not found or duplicated'
+          s = s.replace(old1, new1)
+
+          # 2) batchSeparation: per-song results, partial success friendly
+          old2 = """  const batchSeparation = async () => {
+              const targets = selectedSongs;
+              if (targets.length === 0) return;
+              const snapshots = new Map(targets.map((s) => [s.id, s.separationStatus]));
+              targets.forEach((s) => patchSong(s.id, { separationStatus: 'processing' }));
+              try {
+                await Promise.all(targets.map((s) => separationApi.trigger({ songId: s.id })));
+                showToast('success', `已提交 ${targets.length} 首歌曲的分离任务`);
+              } catch {
+                snapshots.forEach((v, id) => patchSong(id, { separationStatus: v }));
+                showToast('error', '批量分离提交失败');
+              }
+            };
+          """
+          new2 = """  const batchSeparation = async () => {
+              const targets = selectedSongs;
+              if (targets.length === 0) return;
+              const snapshots = new Map(targets.map((s) => [s.id, s.separationStatus]));
+              // 提交成功后歌曲进入排队（pending 在列表里显示为“排队中”）
+              targets.forEach((s) => patchSong(s.id, { separationStatus: 'pending' }));
+              const results = await Promise.all(
+                targets.map((s) =>
+                  separationApi
+                    .trigger({ songId: s.id })
+                    .then(() => ({ id: s.id, ok: true }))
+                    .catch(() => ({ id: s.id, ok: false })),
+                ),
+              );
+              let submitted = 0;
+              let rejected = 0;
+              results.forEach((r) => {
+                if (r.ok) {
+                  submitted += 1;
+                } else {
+                  rejected += 1;
+                  patchSong(r.id, { separationStatus: snapshots.get(r.id) });
+                }
+              });
+              if (rejected === 0) {
+                showToast('success', `已提交 ${submitted} 首歌曲的分离任务`);
+              } else if (submitted > 0) {
+                showToast('warning', `已提交 ${submitted} 首，${rejected} 首未提交（可能已在队列中）`);
+              } else {
+                showToast('error', `批量分离提交失败：${rejected} 首均未提交（可能已在队列中）`);
+              }
+            };
+          """
+          assert s.count(old2) == 1, 'batchSeparation anchor not found or duplicated'
+          s = s.replace(old2, new2)
+
+          open(f, 'w', encoding='utf-8', newline='\n').write(s)
+          print('admin-web Songs.tsx patched OK')
+          EOF
+
       - name: Build image
         run: |
           docker build \
