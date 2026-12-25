@@ -489,6 +489,499 @@ jobs:
           print('demucs runner fast params patched OK')
           EOF
 
+      # ==========================================================
+      # 轮询健壮性修复（2026-12-25）：
+      #  backend:
+      #   1) 分离任务状态轮询仅在 progress/stage 变化时写库并广播；
+      #      任务超过 60 秒后由 2 秒降频到 5 秒/次（减少空转写库与推送）。
+      #   2) 强制停止时结束挂起的轮询 Promise 并阻止在途响应继续拉取，
+      #      避免协程悬挂与停止后仍轮询；创建请求返回前被停止则补发取消。
+      #   3) separator / downloader 日志轮询改为整批去重（修复同一时间戳
+      #      多条日志被丢弃）、失败指数退避（5s→60s）、单轮 limit 200→500、
+      #      满页时 0.5s 补拉，避免突发日志丢失。
+      #   4) 分离任务列表接口批量查询歌曲，去掉逐条 N+1 查询。
+      #  web:
+      #   5) 分离任务页进度已由 WebSocket 实时推送，REST 兜底轮询 5s→15s。
+      # ==========================================================
+      - name: Patch polling robustness (backend + admin-web)
+        if: matrix.name == 'backend' || matrix.name == 'web'
+        run: |
+          python3 - . ${{ matrix.name }} <<'EOF'
+          #!/usr/bin/env python3
+          """Patch NAS-KTV v0.5.0 backend polling / admin separation page issues.
+
+          Run from the source repo root (the directory that contains packages/).
+          Idempotent: re-running on an already patched tree raises AssertionError
+          because the anchors were replaced; used once per CI build.
+          """
+          import os
+          import sys
+
+          ROOT = sys.argv[1] if len(sys.argv) > 1 else '.'
+          os.chdir(ROOT)
+
+
+          def patch_separation_queue():
+              f = 'packages/backend/src/services/separation-queue.ts'
+              s = open(f, encoding='utf-8').read()
+
+              # 1) constants: slow interval + fast phase
+              old = 'const POLL_INTERVAL_MS = 2000;\nconst POLL_TIMEOUT_MS = 30 * 60 * 1000; // 单任务最长 30 分钟\n'
+              assert old in s, 'separation-queue constants anchor not found'
+              new = (
+                  'const POLL_INTERVAL_MS = 2000;\n'
+                  'const POLL_SLOW_INTERVAL_MS = 5000; // 超过快轮询阶段后降频，减少无谓请求\n'
+                  'const POLL_FAST_PHASE_MS = 60000;\n'
+                  'const POLL_TIMEOUT_MS = 30 * 60 * 1000; // 单任务最长 30 分钟\n'
+              )
+              s = s.replace(old, new)
+
+              # 2) QueueItem fields for stop / promise wakeup
+              old = '  pollTimer?: NodeJS.Timeout;\n  pollStartedAt?: number;\n'
+              assert old in s, 'separation-queue QueueItem anchor not found'
+              new = (
+                  '  pollTimer?: NodeJS.Timeout;\n'
+                  '  pollStartedAt?: number;\n'
+                  '  pollStopped?: boolean;\n'
+                  '  resolvePoll?: () => void;\n'
+              )
+              s = s.replace(old, new)
+
+              # 3) forceStop: stop flag + wake up suspended poll promise
+              old = (
+                  '    const item = this.processing.get(taskId);\n'
+                  '    if (item) {\n'
+                  '      this.clearPollTimer(item);\n'
+                  '      this.processing.delete(taskId);\n'
+                  '    }\n'
+              )
+              assert old in s, 'separation-queue forceStop anchor not found'
+              new = (
+                  '    const item = this.processing.get(taskId);\n'
+                  '    if (item) {\n'
+                  '      item.pollStopped = true;\n'
+                  '      this.clearPollTimer(item);\n'
+                  '      this.processing.delete(taskId);\n'
+                  '      // 结束挂起的轮询 Promise，避免 processTask 协程永久悬挂\n'
+                  '      item.resolvePoll?.();\n'
+                  '      item.resolvePoll = undefined;\n'
+                  '    }\n'
+              )
+              s = s.replace(old, new)
+
+              # 4) processTask: 若创建任务请求返回前已被强制停止，补发取消并退出
+              old = (
+                  '      item.separatorTaskId = response.task_id;\n'
+                  '      item.pollStartedAt = Date.now();\n'
+              )
+              assert old in s, 'separation-queue processTask anchor not found'
+              new = (
+                  '      item.separatorTaskId = response.task_id;\n'
+                  '      item.pollStartedAt = Date.now();\n'
+                  '\n'
+                  '      if (item.pollStopped) {\n'
+                  '        // 创建请求期间任务已被强制停止：取消刚创建的分离任务并退出\n'
+                  '        try {\n'
+                  '          await separatorClient.cancelTask(response.task_id);\n'
+                  '        } catch (err) {\n'
+                  '          logger.warn({ err, taskId }, \'Failed to cancel separator task after force stop\');\n'
+                  '        }\n'
+                  '        return;\n'
+                  '      }\n'
+              )
+              s = s.replace(old, new)
+
+              # 5) replace pollTaskStatus body entirely
+              start_anchor = '  private pollTaskStatus(\n'
+              end_anchor = '  private clearPollTimer(item: QueueItem): void {'
+              i = s.find(start_anchor)
+              j = s.find(end_anchor)
+              assert i != -1 and j != -1 and j > i, 'separation-queue pollTaskStatus anchors not found'
+              new_method = """  private pollTaskStatus(
+              item: QueueItem,
+              songTitle: string,
+            ): Promise<void> {
+              const { taskId, songId, separatorTaskId, pollStartedAt } = item;
+
+              if (!separatorTaskId) {
+                return Promise.reject(new Error('No separator task id'));
+              }
+              if (item.pollStopped) {
+                return Promise.resolve();
+              }
+
+              return new Promise<void>((resolve, reject) => {
+                let lastProgress: number | null = null;
+                let lastStage: string | null = null;
+                let settled = false;
+
+                const finish = (fn: () => void): void => {
+                  if (settled) return;
+                  settled = true;
+                  item.resolvePoll = undefined;
+                  fn();
+                };
+
+                // 强制停止时由 forceStop 调用：立即结束挂起的轮询 Promise
+                item.resolvePoll = () => finish(resolve);
+
+                const scheduleNext = (): void => {
+                  if (settled || item.pollStopped) return;
+                  const elapsed = Date.now() - (pollStartedAt ?? Date.now());
+                  const delay =
+                    elapsed < POLL_FAST_PHASE_MS
+                      ? POLL_INTERVAL_MS
+                      : POLL_SLOW_INTERVAL_MS;
+                  item.pollTimer = setTimeout(poll, delay);
+                };
+
+                const poll = async (): Promise<void> => {
+                  if (settled) return;
+                  if (item.pollStopped) {
+                    finish(resolve);
+                    return;
+                  }
+                  try {
+                    // 超时保护
+                    if (pollStartedAt && Date.now() - pollStartedAt > POLL_TIMEOUT_MS) {
+                      throw new Error(
+                        `Polling timeout after ${POLL_TIMEOUT_MS}ms`,
+                      );
+                    }
+
+                    const status = await separatorClient.getTaskStatus(
+                      separatorTaskId,
+                    );
+
+                    // 请求返回期间任务可能已被强制停止 / 移除
+                    if (settled) return;
+                    if (item.pollStopped || !this.processing.has(taskId)) {
+                      finish(resolve);
+                      return;
+                    }
+
+                    const progress = status.progress ?? 0;
+                    const stage = (status.stage as string | null) ?? null;
+
+                    // 仅在进度或阶段变化时写库并广播，避免每 2 秒无变化刷写与推送
+                    if (progress !== lastProgress || stage !== lastStage) {
+                      lastProgress = progress;
+                      lastStage = stage;
+
+                      db.update(schema.separationTasks)
+                        .set({
+                          progress,
+                          stage: stage as any,
+                        })
+                        .where(eq(schema.separationTasks.id, taskId))
+                        .run();
+
+                      this.emit('progress', {
+                        type: 'progress',
+                        taskId,
+                        songId,
+                        songTitle,
+                        progress,
+                        stage: (stage as any) || 'separating',
+                      } as SeparationEvent);
+                    }
+
+                    if (status.status === 'completed') {
+                      this.processing.delete(taskId);
+                      try {
+                        await this.handleTaskCompleted(item, status, songTitle);
+                        finish(resolve);
+                        this.processNext();
+                      } catch (err) {
+                        finish(() => reject(err));
+                      }
+                    } else if (status.status === 'failed') {
+                      this.processing.delete(taskId);
+                      finish(() => reject(new Error(status.error || 'Separation failed')));
+                    } else {
+                      // 继续轮询：递归 setTimeout（不会并发叠加），按任务耗时自适应降频
+                      scheduleNext();
+                    }
+                  } catch (error) {
+                    if (settled) return;
+                    this.processing.delete(item.taskId);
+                    finish(() => reject(error));
+                  }
+                };
+
+                // 首次轮询：先等待一个 interval
+                item.pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
+              });
+            }
+
+          """
+              s = s[:i] + new_method + s[j:]
+              open(f, 'w', encoding='utf-8', newline='\n').write(s)
+              print('separation-queue.ts patched OK')
+
+
+          LOG_POLLER_TEMPLATE = """import http from 'http';
+          import { addExternalEntry } from './log-service';
+          import logger from '../logger';
+
+          const SERVICE_URL =
+            process.env.__URL_ENV__ || '__DEFAULT_URL__';
+          const BASE_POLL_INTERVAL_MS = __BASE_MS__;
+          const MAX_BACKOFF_MS = 60000;
+          const CATCHUP_INTERVAL_MS = 500;
+          const POLL_LIMIT = 500;
+          const POLL_TIMEOUT_MS = 3000;
+
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          let running = false;
+          let consecutiveFailures = 0;
+          let seenKeys: Set<string> = new Set();
+
+          interface RawLogEntry {
+            timestamp?: string;
+            time?: string;
+            level?: string;
+            message?: string;
+            msg?: string;
+            logger?: string;
+          }
+
+          function mapLevel(raw: string): 'debug' | 'info' | 'warn' | 'error' {
+            const lower = raw.toLowerCase();
+            if (lower === 'debug' || lower === 'trace') return 'debug';
+            if (lower === 'warning') return 'warn';
+            if (lower === 'error' || lower === 'critical' || lower === 'fatal') return 'error';
+            return 'info';
+          }
+
+          function entryKey(item: RawLogEntry): string {
+            const ts = item.timestamp || item.time || '';
+            return `${ts}|${item.level || ''}|${item.message || item.msg || ''}|${item.logger || ''}`;
+          }
+
+          function scheduleNext(delayMs: number): void {
+            if (!running) return;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(poll, delayMs);
+          }
+
+          function poll(): void {
+            if (!running) return;
+
+            const url = new URL('/api/logs', SERVICE_URL);
+            url.searchParams.set('limit', String(POLL_LIMIT));
+
+            let handled = false;
+            const fail = (): void => {
+              if (handled) return;
+              handled = true;
+              consecutiveFailures++;
+              const delay = Math.min(
+                BASE_POLL_INTERVAL_MS * Math.pow(2, Math.min(consecutiveFailures - 1, 4)),
+                MAX_BACKOFF_MS,
+              );
+              scheduleNext(delay);
+            };
+            const succeed = (delayMs: number): void => {
+              if (handled) return;
+              handled = true;
+              consecutiveFailures = 0;
+              scheduleNext(delayMs);
+            };
+
+            const req = http.get(
+              {
+                hostname: url.hostname,
+                port: url.port,
+                path: url.pathname + url.search,
+                timeout: POLL_TIMEOUT_MS,
+              },
+              (res) => {
+                let data = '';
+                res.on('data', (chunk) => { data += chunk; });
+                res.on('error', fail);
+                res.on('end', () => {
+                  try {
+                    const parsed = JSON.parse(data);
+                    const raw: RawLogEntry[] = Array.isArray(parsed)
+                      ? parsed
+                      : Array.isArray(parsed?.logs)
+                        ? parsed.logs
+                        : [];
+
+                    // 整批去重：同一时间戳的多条日志不再被误丢；相邻两次响应里重叠的旧日志也不会重复入库
+                    const batchKeys = new Set<string>();
+                    for (const item of raw) {
+                      const key = entryKey(item);
+                      if (seenKeys.has(key) || batchKeys.has(key)) continue;
+                      batchKeys.add(key);
+
+                      const ts = item.timestamp || item.time || new Date().toISOString();
+                      addExternalEntry({
+                        timestamp: ts,
+                        level: mapLevel(item.level || 'info'),
+                        service: '__SERVICE__',
+                        message: item.message || item.msg || '',
+                        ...(item.logger ? { meta: { logger: item.logger } } : {}),
+                      });
+                    }
+                    seenKeys = batchKeys;
+
+                    // 达到 limit 说明可能还有更早的日志没拉完，尽快补拉一轮；否则按基础间隔
+                    succeed(raw.length >= POLL_LIMIT ? CATCHUP_INTERVAL_MS : BASE_POLL_INTERVAL_MS);
+                  } catch {
+                    fail();
+                  }
+                });
+              },
+            );
+
+            req.on('error', fail);
+            req.on('timeout', () => {
+              req.destroy();
+              fail();
+            });
+          }
+
+          export function __START__(): void {
+            if (running) return;
+            running = true;
+            seenKeys = new Set();
+            consecutiveFailures = 0;
+            scheduleNext(BASE_POLL_INTERVAL_MS);
+            logger.info('__LABEL__ log poller started');
+          }
+
+          export function __STOP__(): void {
+            if (!running) return;
+            running = false;
+            if (timer) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            logger.info('__LABEL__ log poller stopped');
+          }
+          """
+
+
+          def patch_pollers():
+              specs = [
+                  (
+                      'packages/backend/src/services/separator-log-poller.ts',
+                      'separator', 'SEPARATOR_SERVICE_URL', 'http://localhost:8001',
+                      'startSeparatorLogPoller', 'stopSeparatorLogPoller', 'Separator', 5000,
+                  ),
+                  (
+                      'packages/backend/src/services/downloader-log-poller.ts',
+                      'downloader', 'DOWNLOADER_SERVICE_URL', 'http://localhost:8002',
+                      'startDownloaderLogPoller', 'stopDownloaderLogPoller', 'Downloader', 5000,
+                  ),
+              ]
+              for path, service, url_env, default_url, start, stop, label, base_ms in specs:
+                  content = (LOG_POLLER_TEMPLATE
+                             .replace('__URL_ENV__', url_env)
+                             .replace('__DEFAULT_URL__', default_url)
+                             .replace('__SERVICE__', service)
+                             .replace('__START__', start)
+                             .replace('__STOP__', stop)
+                             .replace('__LABEL__', label)
+                             .replace('__BASE_MS__', str(base_ms)))
+                  open(path, 'w', encoding='utf-8', newline='\n').write(content)
+                  print(os.path.basename(path) + ' rewritten OK')
+
+
+          def patch_separation_route():
+              f = 'packages/backend/src/routes/separation.ts'
+              s = open(f, encoding='utf-8').read()
+              old = "import { eq, desc, sql } from 'drizzle-orm';"
+              assert old in s, 'separation route import anchor not found'
+              s = s.replace(old, "import { eq, desc, sql, inArray } from 'drizzle-orm';")
+
+              old_block = """      // 关联歌曲信息
+                const itemsWithSong = items.map((task) => {
+                  const song = task.songId
+                    ? db
+                        .select({
+                          id: schema.songs.id,
+                          title: schema.songs.title,
+                          filePath: schema.songs.filePath,
+                          separationStatus: schema.songs.separationStatus,
+                          vocalsPath: schema.songs.vocalsPath,
+                          instrumentalPath: schema.songs.instrumentalPath,
+                        })
+                        .from(schema.songs)
+                        .where(eq(schema.songs.id, task.songId))
+                        .get()
+                    : null;
+                  return { ...task, song };
+                });
+          """
+              assert old_block in s, 'separation route N+1 block anchor not found'
+              new_block = """      // 关联歌曲信息（一次批量查询，避免逐条 N+1）
+                const songIds = Array.from(
+                  new Set(
+                    items
+                      .map((task) => task.songId)
+                      .filter((id): id is number => typeof id === 'number'),
+                  ),
+                );
+                const songRows = songIds.length
+                  ? db
+                      .select({
+                        id: schema.songs.id,
+                        title: schema.songs.title,
+                        filePath: schema.songs.filePath,
+                        separationStatus: schema.songs.separationStatus,
+                        vocalsPath: schema.songs.vocalsPath,
+                        instrumentalPath: schema.songs.instrumentalPath,
+                      })
+                      .from(schema.songs)
+                      .where(inArray(schema.songs.id, songIds))
+                      .all()
+                  : [];
+                const songById = new Map<number, (typeof songRows)[number]>();
+                for (const song of songRows) songById.set(song.id, song);
+                const itemsWithSong = items.map((task) => ({
+                  ...task,
+                  song:
+                    task.songId != null
+                      ? songById.get(task.songId as number) ?? null
+                      : null,
+                }));
+          """
+              s = s.replace(old_block, new_block)
+              open(f, 'w', encoding='utf-8', newline='\n').write(s)
+              print('routes/separation.ts patched OK')
+
+
+          def patch_admin_separation_page():
+              f = 'packages/admin-web/src/pages/Separation.tsx'
+              s = open(f, encoding='utf-8').read()
+              old = """    const interval = setInterval(() => {
+                if (!hidden) loadTasks();
+              }, 5000);
+          """
+              assert old in s, 'admin Separation polling block anchor not found'
+              new = """    // 进度已由 WebSocket 实时推送，这里只做兜底刷新，降低轮询频率
+              const interval = setInterval(() => {
+                if (!hidden) loadTasks();
+              }, 15000);
+          """
+              s = s.replace(old, new)
+              open(f, 'w', encoding='utf-8', newline='\n').write(s)
+              print('admin-web Separation.tsx patched OK')
+
+
+          if __name__ == '__main__':
+              which = sys.argv[2] if len(sys.argv) > 2 else 'all'
+              if which in ('all', 'backend'):
+                  patch_separation_queue()
+                  patch_pollers()
+                  patch_separation_route()
+              if which in ('all', 'web'):
+                  patch_admin_separation_page()
+          EOF
+
       - name: Build image
         run: |
           docker build \
