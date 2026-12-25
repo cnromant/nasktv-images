@@ -161,6 +161,10 @@ jobs:
           anchor = '    # 根路径重定向到 admin'
           assert anchor in src, 'nginx.conf anchor not found - upstream changed'
           tv_blocks = (
+              '    # 跳转一律使用相对路径（Location: /tv/）。\n'
+              '    # 不加此项，nginx 会按容器内监听的 80 端口生成绝对跳转地址，\n'
+              '    # 把外层映射的 8080 剥掉（如 http://host/tv/），落到宿主机 80 端口的其他服务。\n'
+              '    absolute_redirect off;\n'
               '    # tv-app 大屏界面（浏览器模式，同源复用 /api 与 /ws 反代）\n'
               '    location /tv/ {\n'
               '        root /usr/share/nginx/html;\n'
