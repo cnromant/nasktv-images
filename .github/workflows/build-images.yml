@@ -444,8 +444,9 @@ jobs:
       # ==========================================================
       # separator 提速：官方 apply_model 未指定 segment（用模型默认
       # 10 秒窗口）且 overlap=0.25，CPU 上重叠窗口多、速度慢。
-      # 改为可通过环境变量 DEMUCS_SEGMENT / DEMUCS_OVERLAP 调节，
-      # 默认 segment=40、overlap=0.1，速度约提升 2.5 倍，质量影响很小。
+      # 改为可通过环境变量 DEMUCS_SEGMENT / DEMUCS_OVERLAP 调节。
+      # 注意：htdemucs 按模型训练时的 10 秒分段固定架构，segment 必须
+      # 走模型默认（0=None），只有 overlap 可安全调低（默认 0.1）。
       # ==========================================================
       - name: Patch separator demucs runner (CPU fast params)
         if: matrix.name == 'separator'
@@ -467,8 +468,9 @@ jobs:
           assert old in s, 'apply_model block not found - upstream changed'
           new = (
               "        # CPU 提速：官方未指定 segment（用模型默认 10 秒窗口）且 overlap=0.25，\n"
-              "        # 重叠窗口多、速度慢。改为可通过环境变量调节，默认 40 秒 / 0.1 重叠。\n"
-              "        _seg = float(os.environ.get('DEMUCS_SEGMENT', '40') or 0) or None\n"
+              "        # CPU 提速：overlap 由 0.25 调至 0.1（htdemucs 固定按 10 秒分段训练，\n"
+              "        # valid_length 拒绝更长输入，segment 必须用模型默认；0=None 走模型默认）。\n"
+              "        _seg = float(os.environ.get('DEMUCS_SEGMENT', '0') or 0) or None\n"
               "        _ov = float(os.environ.get('DEMUCS_OVERLAP', '0.1'))\n"
               "        sources = apply_model(\n"
               "            model,\n"
