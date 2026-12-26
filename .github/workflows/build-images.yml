@@ -28,11 +28,11 @@ jobs:
             context: .
             dockerfile: packages/web/Dockerfile
     steps:
-      - name: Checkout upstream source (v0.5.0)
+      - name: Checkout upstream source (main 94ba887 for MV transcode)
         uses: actions/checkout@v4
         with:
           repository: fengmuxi/NAS-KTV
-          ref: v0.5.0
+          ref: 94ba887c82140885cb975bfc9a2bd5f27b0a3cc1
 
       - name: Sync version
         run: node scripts/set-version.mjs
@@ -264,9 +264,9 @@ jobs:
           key_add = "\n        case 'Menu':\n        case 'ContextMenu': {\n          e.preventDefault();\n          showQrTemporarily();\n          break;\n        }"
           s = s.replace(anchor_key, anchor_key + key_add)
 
-          old_deps = '  }, [vocalMode, duration, switchVocalMode, seek, handleSkip, navigate]);'
+          old_deps = '  }, [vocalMode, duration, switchVocalMode, seek, handleSkip, navigate, mic.adjustVolume, mic.toggleMute, mic.step]);'
           assert old_deps in s, 'deps anchor not found - upstream changed'
-          s = s.replace(old_deps, '  }, [vocalMode, duration, switchVocalMode, seek, handleSkip, navigate, showQrTemporarily]);')
+          s = s.replace(old_deps, '  }, [vocalMode, duration, switchVocalMode, seek, handleSkip, navigate, mic.adjustVolume, mic.toggleMute, mic.step, showQrTemporarily]);')
 
           old_render = '      {/* 二维码 */}\n      {qrBadge}'
           assert old_render in s, 'main qrBadge render not found - upstream changed'
