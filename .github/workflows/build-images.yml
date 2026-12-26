@@ -1785,6 +1785,19 @@ jobs:
                   fh.write(data)
               print('patched', rel, len(data))
           EOF
+      - name: Fix backend migration 0015 trailing statement-breakpoint
+        if: matrix.name == 'backend'
+        run: |
+          python3 - <<'EOF'
+          p = 'packages/backend/drizzle/0015_ai_parse_review.sql'
+          s = open(p, encoding='utf-8').read()
+          tail = '--> statement-breakpoint\n'
+          assert s.endswith(tail), '0015 tail marker not found'
+          s = s[:-len(tail)] + '\n'
+          open(p, 'w', encoding='utf-8', newline='\n').write(s)
+          print('0015 patched, tail =', repr(s[-60:]))
+          EOF
+
       - name: Build image
         run: |
           docker build \
