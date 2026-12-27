@@ -2525,6 +2525,77 @@ jobs:
           print('lyrics storage & batch patch applied OK')
           PYEOF
 
+      - name: Restore downloader LDDC cache module
+        if: matrix.name == 'downloader'
+        run: |
+          python3 - <<'PYEOF'
+          import base64, os
+
+          target_dir = 'packages/downloader/app/lddc_vendor/LDDC/common/data'
+          os.makedirs(target_dir, exist_ok=True)
+          CACHE_B64 = (
+              'IyBTUERYLUZpbGVDb3B5cmlnaHRUZXh0OiBDb3B5cmlnaHQgKEMpIDIwMjQtMjAyNSDmsonpu5jjga7ph5EgPGNtempAY216ai5v'
+              'cmc+CiMgU1BEWC1MaWNlbnNlLUlkZW50aWZpZXI6IEdQTC0zLjAtb25seQoiIiJIZWFkbGVzcyBpbi1tZW1vcnkgVFRMIGNhY2hl'
+              'IHVzZWQgYnkgdGhlIHZlbmRvcmVkIExEREMgbHlyaWNzIG1vZHVsZXMuCgpUaGUgdXBzdHJlYW0gTEREQyBwYWNrYWdlIGtlZXBz'
+              'IGl0cyBjYWNoZSB1bmRlciBgYExEREMuY29tbW9uLmRhdGEuY2FjaGVgYC4KVGhhdCBwYWNrYWdlIHdhcyB0cmltbWVkIGZyb20g'
+              'dGhlIHZlbmRvcmVkIGNvcHkgaW5zaWRlIHRoZSBkb3dubG9hZGVyIGltYWdlLApzbyB0aGlzIG1vZHVsZSBwcm92aWRlcyB0aGUg'
+              'c21hbGwgQVBJIHN1cmZhY2UgdGhlIGx5cmljcy9kZWNyeXB0b3IgbW9kdWxlcwphY3R1YWxseSB1c2U6IGBgZ2V0KGtleSwgZGVm'
+              'YXVsdD1Ob25lKWBgLCBgYHNldChrZXksIHZhbHVlLCBleHBpcmU9Li4uKWBgIGFuZAp0aGUgYGBtZW1vaXplKClgYCBkZWNvcmF0'
+              'b3IuICBFdmVyeXRoaW5nIGlzIHByb2Nlc3MtbG9jYWwgYW5kIHRocmVhZC1zYWZlOwplbnRyaWVzIGFyZSBkcm9wcGVkIHdoZW4g'
+              'dGhleSBleHBpcmUgb3Igd2hlbiB0aGUgY2FjaGUgcmVhY2hlcyBgYG1heHNpemVgYC4KIiIiCmZyb20gX19mdXR1cmVfXyBpbXBv'
+              'cnQgYW5ub3RhdGlvbnMKCmltcG9ydCBmdW5jdG9vbHMKaW1wb3J0IHRocmVhZGluZwppbXBvcnQgdGltZQpmcm9tIHR5cGluZyBp'
+              'bXBvcnQgQW55LCBDYWxsYWJsZSwgSGFzaGFibGUKCl9fYWxsX18gPSBbIlRUTENhY2hlIiwgImNhY2hlIl0KCl9NSVNTSU5HID0g'
+              'b2JqZWN0KCkKCgpjbGFzcyBUVExDYWNoZToKICAgIGRlZiBfX2luaXRfXyhzZWxmLCBtYXhzaXplOiBpbnQgPSAyMDQ4LCBkZWZh'
+              'dWx0X2V4cGlyZTogZmxvYXQgfCBOb25lID0gTm9uZSkgLT4gTm9uZToKICAgICAgICBzZWxmLl9tYXhzaXplID0gbWF4KDEsIGlu'
+              'dChtYXhzaXplKSkKICAgICAgICBzZWxmLl9kZWZhdWx0X2V4cGlyZSA9IGRlZmF1bHRfZXhwaXJlCiAgICAgICAgc2VsZi5fZGF0'
+              'YTogZGljdFtIYXNoYWJsZSwgdHVwbGVbZmxvYXQgfCBOb25lLCBBbnldXSA9IHt9CiAgICAgICAgc2VsZi5fbG9jayA9IHRocmVh'
+              'ZGluZy5STG9jaygpCgogICAgZGVmIF9wdXJnZV9leHBpcmVkX2xvY2tlZChzZWxmLCBub3c6IGZsb2F0KSAtPiBOb25lOgogICAg'
+              'ICAgIGV4cGlyZWQgPSBbayBmb3IgaywgKGRlYWRsaW5lLCBfKSBpbiBzZWxmLl9kYXRhLml0ZW1zKCkgaWYgZGVhZGxpbmUgaXMg'
+              'bm90IE5vbmUgYW5kIGRlYWRsaW5lIDw9IG5vd10KICAgICAgICBmb3Iga2V5IGluIGV4cGlyZWQ6CiAgICAgICAgICAgIHNlbGYu'
+              'X2RhdGEucG9wKGtleSwgTm9uZSkKCiAgICBkZWYgZ2V0KHNlbGYsIGtleTogSGFzaGFibGUsIGRlZmF1bHQ6IEFueSA9IE5vbmUp'
+              'IC0+IEFueToKICAgICAgICB3aXRoIHNlbGYuX2xvY2s6CiAgICAgICAgICAgIGl0ZW0gPSBzZWxmLl9kYXRhLmdldChrZXksIF9N'
+              'SVNTSU5HKQogICAgICAgICAgICBpZiBpdGVtIGlzIF9NSVNTSU5HOgogICAgICAgICAgICAgICAgcmV0dXJuIGRlZmF1bHQKICAg'
+              'ICAgICAgICAgZGVhZGxpbmUsIHZhbHVlID0gaXRlbQogICAgICAgICAgICBpZiBkZWFkbGluZSBpcyBub3QgTm9uZSBhbmQgZGVh'
+              'ZGxpbmUgPD0gdGltZS50aW1lKCk6CiAgICAgICAgICAgICAgICBzZWxmLl9kYXRhLnBvcChrZXksIE5vbmUpCiAgICAgICAgICAg'
+              'ICAgICByZXR1cm4gZGVmYXVsdAogICAgICAgICAgICByZXR1cm4gdmFsdWUKCiAgICBkZWYgc2V0KHNlbGYsIGtleTogSGFzaGFi'
+              'bGUsIHZhbHVlOiBBbnksIGV4cGlyZTogZmxvYXQgfCBOb25lID0gTm9uZSkgLT4gYm9vbDoKICAgICAgICB0dGwgPSBzZWxmLl9k'
+              'ZWZhdWx0X2V4cGlyZSBpZiBleHBpcmUgaXMgTm9uZSBlbHNlIGV4cGlyZQogICAgICAgIGRlYWRsaW5lID0gTm9uZSBpZiB0dGwg'
+              'aXMgTm9uZSBlbHNlIHRpbWUudGltZSgpICsgZmxvYXQodHRsKQogICAgICAgIHdpdGggc2VsZi5fbG9jazoKICAgICAgICAgICAg'
+              'aWYga2V5IG5vdCBpbiBzZWxmLl9kYXRhIGFuZCBsZW4oc2VsZi5fZGF0YSkgPj0gc2VsZi5fbWF4c2l6ZToKICAgICAgICAgICAg'
+              'ICAgIHNlbGYuX3B1cmdlX2V4cGlyZWRfbG9ja2VkKHRpbWUudGltZSgpKQogICAgICAgICAgICAgICAgd2hpbGUgbGVuKHNlbGYu'
+              'X2RhdGEpID49IHNlbGYuX21heHNpemU6CiAgICAgICAgICAgICAgICAgICAgb2xkZXN0ID0gbmV4dChpdGVyKHNlbGYuX2RhdGEp'
+              'KQogICAgICAgICAgICAgICAgICAgIHNlbGYuX2RhdGEucG9wKG9sZGVzdCwgTm9uZSkKICAgICAgICAgICAgc2VsZi5fZGF0YVtr'
+              'ZXldID0gKGRlYWRsaW5lLCB2YWx1ZSkKICAgICAgICByZXR1cm4gVHJ1ZQoKICAgIGRlZiBkZWxldGUoc2VsZiwga2V5OiBIYXNo'
+              'YWJsZSkgLT4gYm9vbDoKICAgICAgICB3aXRoIHNlbGYuX2xvY2s6CiAgICAgICAgICAgIHJldHVybiBzZWxmLl9kYXRhLnBvcChr'
+              'ZXksIF9NSVNTSU5HKSBpcyBub3QgX01JU1NJTkcKCiAgICBkZWYgcG9wKHNlbGYsIGtleTogSGFzaGFibGUsIGRlZmF1bHQ6IEFu'
+              'eSA9IE5vbmUpIC0+IEFueToKICAgICAgICB3aXRoIHNlbGYuX2xvY2s6CiAgICAgICAgICAgIGl0ZW0gPSBzZWxmLl9kYXRhLnBv'
+              'cChrZXksIF9NSVNTSU5HKQogICAgICAgICAgICBpZiBpdGVtIGlzIF9NSVNTSU5HOgogICAgICAgICAgICAgICAgcmV0dXJuIGRl'
+              'ZmF1bHQKICAgICAgICAgICAgZGVhZGxpbmUsIHZhbHVlID0gaXRlbQogICAgICAgICAgICBpZiBkZWFkbGluZSBpcyBub3QgTm9u'
+              'ZSBhbmQgZGVhZGxpbmUgPD0gdGltZS50aW1lKCk6CiAgICAgICAgICAgICAgICByZXR1cm4gZGVmYXVsdAogICAgICAgICAgICBy'
+              'ZXR1cm4gdmFsdWUKCiAgICBkZWYgY2xlYXIoc2VsZikgLT4gTm9uZToKICAgICAgICB3aXRoIHNlbGYuX2xvY2s6CiAgICAgICAg'
+              'ICAgIHNlbGYuX2RhdGEuY2xlYXIoKQoKICAgIGRlZiBtZW1vaXplKHNlbGYsIGV4cGlyZTogZmxvYXQgfCBOb25lID0gTm9uZSkg'
+              'LT4gQ2FsbGFibGVbW0NhbGxhYmxlWy4uLiwgQW55XV0sIENhbGxhYmxlWy4uLiwgQW55XV06CiAgICAgICAgZGVmIGRlY29yYXRv'
+              'cihmdW5jOiBDYWxsYWJsZVsuLi4sIEFueV0pIC0+IENhbGxhYmxlWy4uLiwgQW55XToKICAgICAgICAgICAgQGZ1bmN0b29scy53'
+              'cmFwcyhmdW5jKQogICAgICAgICAgICBkZWYgd3JhcHBlcigqYXJnczogQW55LCAqKmt3YXJnczogQW55KSAtPiBBbnk6CiAgICAg'
+              'ICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAgICAga2V5OiBBbnkgPSAoIm1lbW8iLCBmdW5jLl9fbW9kdWxlX18sIGZ1'
+              'bmMuX19xdWFsbmFtZV9fLCBhcmdzLCB0dXBsZShzb3J0ZWQoa3dhcmdzLml0ZW1zKCkpKSkKICAgICAgICAgICAgICAgICAgICBo'
+              'YXNoKGtleSkKICAgICAgICAgICAgICAgIGV4Y2VwdCBUeXBlRXJyb3I6CiAgICAgICAgICAgICAgICAgICAga2V5ID0gKCJtZW1v'
+              'IiwgZnVuYy5fX21vZHVsZV9fLCBmdW5jLl9fcXVhbG5hbWVfXywgcmVwcihhcmdzKSwgcmVwcih0dXBsZShzb3J0ZWQoa3dhcmdz'
+              'Lml0ZW1zKCkpKSkpCiAgICAgICAgICAgICAgICBjYWNoZWQgPSBzZWxmLmdldChrZXksIF9NSVNTSU5HKQogICAgICAgICAgICAg'
+              'ICAgaWYgY2FjaGVkIGlzIG5vdCBfTUlTU0lORzoKICAgICAgICAgICAgICAgICAgICByZXR1cm4gY2FjaGVkCiAgICAgICAgICAg'
+              'ICAgICByZXN1bHQgPSBmdW5jKCphcmdzLCAqKmt3YXJncykKICAgICAgICAgICAgICAgIHNlbGYuc2V0KGtleSwgcmVzdWx0LCBl'
+              'eHBpcmU9ZXhwaXJlKQogICAgICAgICAgICAgICAgcmV0dXJuIHJlc3VsdAoKICAgICAgICAgICAgcmV0dXJuIHdyYXBwZXIKCiAg'
+              'ICAgICAgcmV0dXJuIGRlY29yYXRvcgoKCmNhY2hlID0gVFRMQ2FjaGUoKQo='
+          )
+          cache_src = base64.b64decode(CACHE_B64).decode('utf-8')
+          with open(os.path.join(target_dir, 'cache.py'), 'w', encoding='utf-8', newline='\n') as f:
+              f.write(cache_src)
+          with open(os.path.join(target_dir, '__init__.py'), 'w', encoding='utf-8', newline='\n') as f:
+              f.write('')
+          print('LDDC common.data.cache restored')
+          PYEOF
+
+
       - name: Fix backend migration 0015 trailing statement-breakpoint
         if: matrix.name == 'backend'
         run: |
