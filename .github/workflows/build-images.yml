@@ -1785,6 +1785,746 @@ jobs:
                   fh.write(data)
               print('patched', rel, len(data))
           EOF
+      - name: Patch lyrics storage & batch lyrics
+        if: matrix.name == 'backend' || matrix.name == 'web'
+        run: |
+          python3 - <<'PYEOF'
+          #!/usr/bin/env python3
+          """Patch NAS-KTV v0.5.0: lyrics saved to writable data/lyrics + batch lyrics fill.
+
+          Applied after the existing polling/admin-web/backup patches in CI.
+          """
+          import os
+
+          ROOT = os.getcwd()
+
+
+          def read(rel):
+              return open(os.path.join(ROOT, rel), encoding='utf-8').read()
+
+
+          def write(rel, content):
+              p = os.path.join(ROOT, rel)
+              os.makedirs(os.path.dirname(p), exist_ok=True)
+              open(p, 'w', encoding='utf-8', newline='\n').write(content)
+
+
+          # ---------------------------------------------------------------------------
+          # 1) separation.ts: PUT /songs/:id/lyrics -> data/lyrics/<songId>.lrc
+          # ---------------------------------------------------------------------------
+          f = 'packages/backend/src/routes/separation.ts'
+          s = read(f)
+          old = """      if (!song.filePath) {
+                  throw createAppError('Song has no file path', 400);
+                }
+                const lyricsFile = path
+                  .join(
+                    path.dirname(song.filePath),
+                    path.basename(song.filePath, path.extname(song.filePath)) + '.lrc',
+                  )
+                  .replace(/\\\\/g, '/');
+                fs.mkdirSync(path.dirname(lyricsFile), { recursive: true });
+          """
+          new = """      if (!song.filePath) {
+                  throw createAppError('Song has no file path', 400);
+                }
+                // 歌词统一保存到可写数据卷 data/lyrics/<songId>.lrc（源媒体目录可能是只读挂载）
+                const lyricsDir = path.resolve(config.projectRoot, 'data', 'lyrics');
+                const lyricsFile = path.join(lyricsDir, `${songId}.lrc`).replace(/\\\\/g, '/');
+                fs.mkdirSync(lyricsDir, { recursive: true });
+          """
+          assert old in s, 'separation.ts lyricsFile anchor not found'
+          s = s.replace(old, new, 1)
+
+          old_del = """      if (song.lyricsPath && fs.existsSync(song.lyricsPath)) {
+                  fs.unlinkSync(song.lyricsPath);
+                }
+          """
+          new_del = """      if (song.lyricsPath && fs.existsSync(song.lyricsPath)) {
+                  try {
+                    fs.unlinkSync(song.lyricsPath);
+                  } catch (unlinkErr) {
+                    // 只读源目录里的旧歌词文件无法删除：仅解除数据库引用，不阻塞操作
+                    logger.warn({ err: unlinkErr, path: song.lyricsPath }, 'Failed to unlink lyrics file');
+                  }
+                }
+          """
+          assert old_del in s, 'separation.ts delete lyrics anchor not found'
+          s = s.replace(old_del, new_del, 1)
+          write(f, s)
+
+          # ---------------------------------------------------------------------------
+          # 2) scanner.ts: embedded lyrics -> data/lyrics/<songId>.lrc
+          # ---------------------------------------------------------------------------
+          f = 'packages/backend/src/services/scanner.ts'
+          s = read(f)
+          old_b1 = """            const embeddedPath = path
+                        .join(
+                          path.dirname(filePath),
+                          path.basename(filePath, path.extname(filePath)) + '.lrc',
+                        )
+                        .replace(/\\\\/g, '/');
+          """
+          new_b1 = """            const embeddedPath = path
+                        .join(config.projectRoot, 'data', 'lyrics', `${song.id}.lrc`)
+                        .replace(/\\\\/g, '/');
+          """
+          assert old_b1 in s, 'scanner.ts backfill embedded anchor not found'
+          s = s.replace(old_b1, new_b1, 1)
+
+          old_b2 = """        const embeddedLyricsPath = path
+                    .join(
+                      path.dirname(filePath),
+                      path.basename(filePath, path.extname(filePath)) + '.lrc',
+                    )
+                    .replace(/\\\\/g, '/');
+          """
+          new_b2 = """        const embeddedLyricsPath = path
+                    .join(config.projectRoot, 'data', 'lyrics', `${newSong.id}.lrc`)
+                    .replace(/\\\\/g, '/');
+          """
+          assert old_b2 in s, 'scanner.ts new-song embedded anchor not found'
+          s = s.replace(old_b2, new_b2, 1)
+          write(f, s)
+
+          # ---------------------------------------------------------------------------
+          # 3) routes/lyrics.ts: batch endpoints
+          # ---------------------------------------------------------------------------
+          f = 'packages/backend/src/routes/lyrics.ts'
+          s = read(f)
+          old_imp = "import { lyricsClient } from '../services/lyrics-client';\n"
+          new_imp = (
+              "import { lyricsClient } from '../services/lyrics-client';\n"
+              "import {\n"
+              "  startLyricsBatch,\n"
+              "  getLyricsBatchStatus,\n"
+              "  stopLyricsBatch,\n"
+              "} from '../services/lyrics-batch';\n"
+          )
+          assert old_imp in s, 'routes/lyrics.ts import anchor not found'
+          s = s.replace(old_imp, new_imp, 1)
+
+          old_export = "export default router;\n"
+          batch_routes = """/**
+           * POST /api/lyrics/batch - 启动批量自动补歌词（默认只补缺失歌词的音频歌曲）
+           * body: { songIds?: number[], fileType?: 'audio' | 'video' | 'all' }
+           */
+          router.post('/batch', authenticateToken, async (req: Request, res: Response) => {
+            try {
+              const songIds = Array.isArray(req.body?.songIds)
+                ? (req.body.songIds as unknown[])
+                    .map((v) => Number(v))
+                    .filter((v) => Number.isInteger(v) && v > 0)
+                : undefined;
+              const fileType =
+                typeof req.body?.fileType === 'string' ? req.body.fileType : 'audio';
+              const status = startLyricsBatch({ songIds, fileType });
+              res.json({ success: true, data: status });
+            } catch (error) {
+              logger.error('lyrics batch start error:', error);
+              res.status(409).json({
+                success: false,
+                error: error instanceof Error ? error.message : '批量补歌词启动失败',
+              });
+            }
+          });
+
+          /** GET /api/lyrics/batch/status - 批量补歌词进度 */
+          router.get('/batch/status', authenticateToken, async (_req: Request, res: Response) => {
+            res.json({ success: true, data: getLyricsBatchStatus() });
+          });
+
+          /** POST /api/lyrics/batch/stop - 请求停止批量补歌词（当前几首完成后停止） */
+          router.post('/batch/stop', authenticateToken, async (_req: Request, res: Response) => {
+            res.json({ success: true, data: stopLyricsBatch() });
+          });
+
+          """
+          assert old_export in s, 'routes/lyrics.ts export anchor not found'
+          s = s.replace(old_export, batch_routes + old_export, 1)
+          write(f, s)
+
+          # ---------------------------------------------------------------------------
+          # 4) new service: lyrics-batch.ts
+          # ---------------------------------------------------------------------------
+          LYRICS_BATCH_TS = r'''import fs from 'fs';
+          import path from 'path';
+          import { eq } from 'drizzle-orm';
+          import { db, schema } from '../db';
+          import { config } from '../config';
+          import logger from '../logger';
+          import { parseLRC } from './lyrics-parser';
+          import { lyricsClient, LyricCandidate } from './lyrics-client';
+
+          export interface LyricsBatchError {
+            songId: number;
+            title: string;
+            reason: string;
+          }
+
+          export interface LyricsBatchStatus {
+            running: boolean;
+            total: number;
+            processed: number;
+            success: number;
+            failed: number;
+            skipped: number;
+            current: string | null;
+            startedAt: string | null;
+            finishedAt: string | null;
+            stopRequested: boolean;
+            fatalError: string | null;
+            errors: LyricsBatchError[];
+          }
+
+          function initialStatus(): LyricsBatchStatus {
+            return {
+              running: false,
+              total: 0,
+              processed: 0,
+              success: 0,
+              failed: 0,
+              skipped: 0,
+              current: null,
+              startedAt: null,
+              finishedAt: null,
+              stopRequested: false,
+              fatalError: null,
+              errors: [],
+            };
+          }
+
+          let status: LyricsBatchStatus = initialStatus();
+
+          export function getLyricsBatchStatus(): LyricsBatchStatus {
+            return { ...status, errors: status.errors.slice(-50) };
+          }
+
+          export function stopLyricsBatch(): LyricsBatchStatus {
+            if (status.running) status.stopRequested = true;
+            return getLyricsBatchStatus();
+          }
+
+          interface BatchSong {
+            id: number;
+            title: string;
+            artistName: string | null;
+            fileType: string | null;
+            lyricsPath: string | null;
+          }
+
+          function lyricsDir(): string {
+            return path.resolve(config.projectRoot, 'data', 'lyrics');
+          }
+
+          function hasUsableLyrics(lyricsPath: string | null): boolean {
+            if (!lyricsPath) return false;
+            try {
+              const st = fs.statSync(lyricsPath);
+              return st.isFile() && st.size > 0;
+            } catch {
+              return false;
+            }
+          }
+
+          function sleep(ms: number): Promise<void> {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+          }
+
+          function stripVersionSuffix(text: string): string {
+            return text
+              .replace(
+                /[（(【\[]\s*(?:live|现场版?|演唱会|伴奏|纯音乐|dj版?|remix|片段|cover|翻唱|试听)[^）)】\]]*[）)】\]]/gi,
+                '',
+              )
+              .trim();
+          }
+
+          function cleanTitleForQuery(title: string): string {
+            const cleaned = stripVersionSuffix(title || '');
+            return cleaned || (title || '').trim();
+          }
+
+          function normalizeText(text: string): string {
+            return stripVersionSuffix(text || '')
+              .toLowerCase()
+              .replace(/[\s\-_·.,，。!！?？'"“”‘’（）()【】\[\]《》<>:：&＆+/\\]/g, '');
+          }
+
+          const SOURCE_PRIORITY: Record<string, number> = {
+            qm: 0,
+            netease: 1,
+            kugou: 2,
+            lrclib: 3,
+          };
+
+          function scoreCandidate(candidate: LyricCandidate, title: string, artist: string): number {
+            const nt = normalizeText(title);
+            const nc = normalizeText(candidate.title || '');
+            if (!nt || !nc) return 0;
+            let titleScore = 0;
+            if (nc === nt) {
+              titleScore = 100;
+            } else if (nc.includes(nt) || nt.includes(nc)) {
+              const minLen = Math.min(nc.length, nt.length);
+              const maxLen = Math.max(nc.length, nt.length);
+              if (minLen >= 2) titleScore = Math.round((70 * minLen) / maxLen);
+            }
+            if (titleScore < 65) return 0;
+
+            const na = normalizeText(artist);
+            const nca = normalizeText(candidate.artist || '');
+            let artistScore = 0;
+            if (na && !/未知歌手/.test(artist)) {
+              if (!nca) {
+                artistScore = -10;
+              } else if (nca === na || nca.includes(na) || na.includes(nca)) {
+                artistScore = 40;
+              } else {
+                artistScore = -30;
+              }
+            }
+            return titleScore + artistScore;
+          }
+
+          function candidateIndex(candidate: LyricCandidate, fallback: number): number {
+            const parts = String(candidate.key || '').split('|');
+            if (parts.length >= 3) {
+              const parsed = parseInt(parts[2], 10);
+              if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+            }
+            return fallback;
+          }
+
+          function isServiceFailure(error: unknown): boolean {
+            const msg = error instanceof Error ? error.message : String(error);
+            return /fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|aborted|timeout|lyrics (?:502|503|504|500)\b|socket hang up/i.test(
+              msg,
+            );
+          }
+
+          function errorMessage(error: unknown): string {
+            if (error instanceof Error) return error.message;
+            return String(error);
+          }
+
+          async function fillOne(song: BatchSong): Promise<{ source: string; lines: number }> {
+            const artist = (song.artistName || '').trim();
+            const queryTitle = cleanTitleForQuery(song.title);
+            const keyword =
+              artist && !/未知歌手/.test(artist) ? `${artist} ${queryTitle}` : queryTitle;
+
+            const submitted = await lyricsClient.submitSearch(keyword);
+            const searchId = submitted.search_id;
+
+            let result: Awaited<ReturnType<typeof lyricsClient.getSearch>> | null = null;
+            for (let i = 0; i < 40; i += 1) {
+              await sleep(500);
+              const r = await lyricsClient.getSearch(searchId);
+              if (r.status === 'done') {
+                result = r;
+                break;
+              }
+              if (r.status === 'failed') {
+                throw new Error('歌词搜索失败');
+              }
+            }
+            if (!result) throw new Error('歌词搜索超时');
+            if (!result.results || result.results.length === 0) {
+              throw new Error('未搜索到候选歌词');
+            }
+
+            const ranked = result.results
+              .map((candidate, index) => ({
+                candidate,
+                index,
+                score: scoreCandidate(candidate, queryTitle, artist),
+              }))
+              .filter((x) => x.score >= 65)
+              .sort((a, b) => {
+                if (b.score !== a.score) return b.score - a.score;
+                const pa = SOURCE_PRIORITY[a.candidate.source] ?? 9;
+                const pb = SOURCE_PRIORITY[b.candidate.source] ?? 9;
+                if (pa !== pb) return pa - pb;
+                return a.index - b.index;
+              });
+
+            if (ranked.length === 0) {
+              throw new Error('未找到歌名匹配的候选');
+            }
+
+            for (const item of ranked.slice(0, 3)) {
+              if (status.stopRequested) throw new Error('已停止');
+              let preview;
+              try {
+                preview = await lyricsClient.getPreview(
+                  searchId,
+                  item.candidate.source,
+                  candidateIndex(item.candidate, item.index),
+                );
+              } catch (err) {
+                if (isServiceFailure(err)) throw err;
+                continue;
+              }
+              const lrc = preview.lrc || '';
+              if (!lrc.trim()) continue;
+              const parsed = parseLRC(lrc);
+              if (parsed.lines.length === 0) continue;
+
+              const dir = lyricsDir();
+              fs.mkdirSync(dir, { recursive: true });
+              const file = path.join(dir, `${song.id}.lrc`).replace(/\\/g, '/');
+              if (fs.existsSync(file)) {
+                try {
+                  fs.copyFileSync(file, file + '.bak');
+                } catch {
+                  // ignore backup failure
+                }
+              }
+              fs.writeFileSync(file, lrc, 'utf-8');
+              db.update(schema.songs)
+                .set({ lyricsPath: file })
+                .where(eq(schema.songs.id, song.id))
+                .run();
+
+              return { source: item.candidate.source, lines: parsed.lines.length };
+            }
+
+            throw new Error('候选中没有可用歌词');
+          }
+
+          async function runBatch(targets: BatchSong[]): Promise<void> {
+            const queue = targets.slice();
+            const CONCURRENCY = 3;
+
+            const worker = async () => {
+              while (!status.stopRequested && queue.length > 0) {
+                const song = queue.shift() as BatchSong;
+                status.current = song.title;
+                try {
+                  const filled = await fillOne(song);
+                  status.success += 1;
+                  logger.info(
+                    `[lyrics-batch] filled song ${song.id} (${song.title}) from ${filled.source}, ${filled.lines} lines`,
+                  );
+                } catch (error) {
+                  const reason = errorMessage(error);
+                  status.failed += 1;
+                  if (status.errors.length < 200) {
+                    status.errors.push({ songId: song.id, title: song.title, reason });
+                  }
+                  logger.warn(`[lyrics-batch] failed song ${song.id} (${song.title}): ${reason}`);
+                  if (isServiceFailure(error)) {
+                    status.stopRequested = true;
+                    status.fatalError = `歌词服务不可用：${reason}`;
+                  }
+                } finally {
+                  status.processed += 1;
+                }
+              }
+            };
+
+            await Promise.all(
+              Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker()),
+            );
+
+            status.current = null;
+            status.running = false;
+            status.skipped = Math.max(0, status.total - status.processed);
+            status.finishedAt = new Date().toISOString();
+            logger.info(
+              `[lyrics-batch] finished total=${status.total} success=${status.success} failed=${status.failed} skipped=${status.skipped}`,
+            );
+          }
+
+          export function startLyricsBatch(options: {
+            songIds?: number[];
+            fileType?: string;
+          } = {}): LyricsBatchStatus {
+            if (status.running) {
+              throw new Error('批量补歌词正在运行中');
+            }
+
+            const rows = db
+              .select({
+                id: schema.songs.id,
+                title: schema.songs.title,
+                artistName: schema.artists.name,
+                fileType: schema.songs.fileType,
+                lyricsPath: schema.songs.lyricsPath,
+              })
+              .from(schema.songs)
+              .leftJoin(schema.artists, eq(schema.songs.artistId, schema.artists.id))
+              .all() as BatchSong[];
+
+            const wantedType =
+              options.fileType === 'all' ? null : options.fileType || 'audio';
+            const idFilter =
+              options.songIds && options.songIds.length > 0
+                ? new Set(options.songIds)
+                : null;
+
+            const targets = rows.filter((row) => {
+              if (idFilter && !idFilter.has(row.id)) return false;
+              if (wantedType && (row.fileType || 'audio') !== wantedType) return false;
+              return !hasUsableLyrics(row.lyricsPath);
+            });
+
+            status = {
+              ...initialStatus(),
+              total: targets.length,
+              startedAt: new Date().toISOString(),
+            };
+
+            if (targets.length === 0) {
+              status.finishedAt = status.startedAt;
+              status.skipped = 0;
+              return getLyricsBatchStatus();
+            }
+
+            status.running = true;
+            void runBatch(targets);
+            return getLyricsBatchStatus();
+          }
+          '''
+          write('packages/backend/src/services/lyrics-batch.ts', LYRICS_BATCH_TS)
+
+          # ---------------------------------------------------------------------------
+          # 5) admin-web api/lyrics.ts: batch calls
+          # ---------------------------------------------------------------------------
+          f = 'packages/admin-web/src/api/lyrics.ts'
+          s = read(f)
+          old_iface = "export const lyricsApi = {\n"
+          new_iface = """export interface LyricsBatchError {
+            songId: number;
+            title: string;
+            reason: string;
+          }
+
+          export interface LyricsBatchStatus {
+            running: boolean;
+            total: number;
+            processed: number;
+            success: number;
+            failed: number;
+            skipped: number;
+            current: string | null;
+            startedAt: string | null;
+            finishedAt: string | null;
+            stopRequested: boolean;
+            fatalError: string | null;
+            errors: LyricsBatchError[];
+          }
+
+          export const lyricsApi = {
+            batch: (params?: { songIds?: number[]; fileType?: string }): Promise<LyricsBatchStatus> =>
+              client
+                .post<ApiResponse<LyricsBatchStatus>>('/lyrics/batch', params || {})
+                .then((res) => res.data.data),
+            batchStatus: (): Promise<LyricsBatchStatus> =>
+              client
+                .get<ApiResponse<LyricsBatchStatus>>('/lyrics/batch/status')
+                .then((res) => res.data.data),
+            stopBatch: (): Promise<LyricsBatchStatus> =>
+              client
+                .post<ApiResponse<LyricsBatchStatus>>('/lyrics/batch/stop')
+                .then((res) => res.data.data),
+          """
+          assert old_iface in s, 'api/lyrics.ts export anchor not found'
+          s = s.replace(old_iface, new_iface, 1)
+          write(f, s)
+
+          # ---------------------------------------------------------------------------
+          # 6) admin-web Songs.tsx: 一键补全歌词 button + progress banner
+          # ---------------------------------------------------------------------------
+          f = 'packages/admin-web/src/pages/Songs.tsx'
+          s = read(f)
+
+          old_imp = "import { songsApi } from '../api/songs';\n"
+          new_imp = (
+              "import { songsApi } from '../api/songs';\n"
+              "import { lyricsApi, type LyricsBatchStatus } from '../api/lyrics';\n"
+          )
+          assert old_imp in s, 'Songs.tsx songsApi import anchor not found'
+          s = s.replace(old_imp, new_imp, 1)
+
+          old_state = "  const lyricsFileInputRef = useRef<HTMLInputElement | null>(null);\n"
+          new_state = (
+              "  const lyricsFileInputRef = useRef<HTMLInputElement | null>(null);\n"
+              "  const [lyricsBatch, setLyricsBatch] = useState<LyricsBatchStatus | null>(null);\n"
+              "  const [lyricsBatchStarting, setLyricsBatchStarting] = useState(false);\n"
+          )
+          assert old_state in s, 'Songs.tsx lyrics state anchor not found'
+          s = s.replace(old_state, new_state, 1)
+
+          old_handler = "  const handleReset = () => {\n"
+          handler = """  // 批量自动补歌词（音频歌曲）
+            const startLyricsBatch = async () => {
+              setLyricsBatchStarting(true);
+              try {
+                const st = await lyricsApi.batch({ fileType: 'audio' });
+                setLyricsBatch(st);
+                if (!st.running) {
+                  showToast('info', st.total === 0 ? '所有音频歌曲都已有歌词' : '批量补歌词已结束');
+                } else {
+                  showToast('success', `开始为 ${st.total} 首缺歌词的音频歌曲自动匹配歌词`);
+                }
+              } catch (err) {
+                const msg =
+                  (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                  '批量补歌词启动失败';
+                showToast('error', msg);
+              } finally {
+                setLyricsBatchStarting(false);
+              }
+            };
+
+            const stopLyricsBatch = async () => {
+              try {
+                const st = await lyricsApi.stopBatch();
+                setLyricsBatch(st);
+                showToast('info', '已请求停止，等待当前歌曲处理完成');
+              } catch {
+                showToast('error', '停止失败');
+              }
+            };
+
+            useEffect(() => {
+              let cancelled = false;
+              lyricsApi
+                .batchStatus()
+                .then((st) => {
+                  if (!cancelled && (st.running || st.total > 0)) setLyricsBatch(st);
+                })
+                .catch(() => undefined);
+              return () => {
+                cancelled = true;
+              };
+            }, []);
+
+            useEffect(() => {
+              if (!lyricsBatch?.running) return;
+              const timer = window.setInterval(async () => {
+                try {
+                  const st = await lyricsApi.batchStatus();
+                  setLyricsBatch(st);
+                  if (!st.running) {
+                    window.clearInterval(timer);
+                    fetchSongs({ showLoading: false });
+                    if (st.fatalError) {
+                      showToast('error', `补歌词中止：${st.fatalError}`);
+                    } else if (st.failed > 0) {
+                      showToast(
+                        'warning',
+                        `补歌词完成：成功 ${st.success} 首，未匹配 ${st.failed} 首`,
+                      );
+                    } else {
+                      showToast('success', `补歌词完成：成功 ${st.success} 首`);
+                    }
+                  }
+                } catch {
+                  // 轮询失败忽略，下次继续
+                }
+              }, 2000);
+              return () => window.clearInterval(timer);
+            }, [lyricsBatch?.running, fetchSongs, showToast]);
+
+          """
+          assert old_handler in s, 'Songs.tsx handleReset anchor not found'
+          s = s.replace(old_handler, handler + old_handler, 1)
+
+          old_header_btn = """        <div className="flex items-center gap-sm">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={handleRefresh}
+                      loading={refreshing}
+                      leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+                    >
+                      刷新
+                    </Button>
+                  </div>
+                </div>
+          """
+          new_header_btn = """        <div className="flex items-center gap-sm">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={startLyricsBatch}
+                      loading={lyricsBatchStarting}
+                      disabled={!!lyricsBatch?.running}
+                      leftIcon={<FileText className="w-3.5 h-3.5" />}
+                    >
+                      一键补全歌词
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={handleRefresh}
+                      loading={refreshing}
+                      leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+                    >
+                      刷新
+                    </Button>
+                  </div>
+                </div>
+
+                {lyricsBatch && (lyricsBatch.running || lyricsBatch.total > 0) && (
+                  <div className="bg-paper-2 border border-border rounded-lg p-md flex flex-wrap items-center gap-sm text-sm">
+                    <span className="font-medium text-ink">
+                      歌词补全{lyricsBatch.running ? '进行中' : '已结束'}
+                    </span>
+                    <span className="text-ink-2">
+                      进度 {lyricsBatch.processed}/{lyricsBatch.total}
+                    </span>
+                    <span className="text-accent">成功 {lyricsBatch.success}</span>
+                    <span className="text-ink-2">失败/未匹配 {lyricsBatch.failed}</span>
+                    {lyricsBatch.skipped > 0 && (
+                      <span className="text-ink-3">未处理 {lyricsBatch.skipped}</span>
+                    )}
+                    {lyricsBatch.running && lyricsBatch.current && (
+                      <span className="text-ink-3 truncate max-w-[260px]">
+                        当前：{lyricsBatch.current}
+                      </span>
+                    )}
+                    {lyricsBatch.fatalError && (
+                      <span className="text-ink-2">中止原因：{lyricsBatch.fatalError}</span>
+                    )}
+                    <div className="flex-1" />
+                    {lyricsBatch.running ? (
+                      <Button size="sm" variant="ghost" onClick={stopLyricsBatch}>
+                        停止
+                      </Button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="text-xs text-ink-3 hover:text-ink"
+                        onClick={() => setLyricsBatch(null)}
+                      >
+                        关闭
+                      </button>
+                    )}
+                  </div>
+                )}
+          """
+          assert old_header_btn in s, 'Songs.tsx header button anchor not found'
+          s = s.replace(old_header_btn, new_header_btn, 1)
+          write(f, s)
+
+          # ---------------------------------------------------------------------------
+          # 7) backup-service.ts: include data/lyrics in full backup
+          # ---------------------------------------------------------------------------
+          f = 'packages/backend/src/services/backup-service.ts'
+          s = read(f)
+          old_bk = "const FULL_BACKUP_INCLUDE_DIRS = ['uploads', 'transcoded', 'separation'];"
+          new_bk = "const FULL_BACKUP_INCLUDE_DIRS = ['uploads', 'transcoded', 'separation', 'lyrics'];"
+          assert old_bk in s, 'backup-service.ts FULL_BACKUP_INCLUDE_DIRS anchor not found'
+          s = s.replace(old_bk, new_bk, 1)
+          write(f, s)
+
+          print('lyrics storage & batch patch applied OK')
+          PYEOF
+
       - name: Fix backend migration 0015 trailing statement-breakpoint
         if: matrix.name == 'backend'
         run: |
