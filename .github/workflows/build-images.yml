@@ -2609,6 +2609,182 @@ jobs:
           print('0015 patched, tail =', repr(s[-60:]))
           EOF
 
+      - name: Patch backend separation batch endpoint
+        if: matrix.name == 'backend'
+        run: |
+          python3 - <<'EOF'
+          f = 'packages/backend/src/routes/separation.ts'
+          s = open(f, encoding='utf-8').read()
+
+          anchor = "/**\n * GET /api/separation/tasks - 分离任务列表（支持分页和状态筛选）\n */\nrouter.get("
+          assert s.count(anchor) == 1, 'batch separation anchor not found or duplicated'
+
+          route = """/**
+           * POST /api/separation/batch - 一键分离剩余未完成的歌曲（跳过已完成/排队中/处理中）
+           */
+          router.post('/separation/batch', authenticateToken, async (req: Request, res: Response) => {
+            try {
+              const model = getSeparationModel();
+              const rows = db
+                .select({
+                  id: schema.songs.id,
+                  title: schema.songs.title,
+                  separationStatus: schema.songs.separationStatus,
+                  vocalsPath: schema.songs.vocalsPath,
+                  instrumentalPath: schema.songs.instrumentalPath,
+                })
+                .from(schema.songs)
+                .all();
+
+              let enqueued = 0;
+              let skipped = 0;
+              for (const row of rows) {
+                if (row.separationStatus === 'pending' || row.separationStatus === 'processing') continue;
+                const hasVocal = Boolean(row.vocalsPath && row.vocalsPath.length > 0);
+                const hasInstrumental = Boolean(row.instrumentalPath && row.instrumentalPath.length > 0);
+                if (row.separationStatus === 'completed' && hasVocal && hasInstrumental) continue;
+                try {
+                  separationQueue.enqueue(row.id, model);
+                  enqueued += 1;
+                } catch (err) {
+                  skipped += 1;
+                  logger.warn({ err, songId: row.id }, 'Batch separation skipped song');
+                }
+              }
+
+              logger.info({ enqueued, skipped, model }, 'Batch separation enqueued');
+              res.json({ success: true, data: { enqueued, skipped, model } });
+            } catch (error) {
+              logger.error('Error starting batch separation:', error);
+              res.status(500).json({
+                success: false,
+                error: error instanceof Error ? error.message : 'Failed to start batch separation',
+              });
+            }
+          });
+
+          """
+
+          s = s.replace(anchor, route + anchor, 1)
+          open(f, 'w', encoding='utf-8', newline='\n').write(s)
+          print('separation batch endpoint added')
+          EOF
+
+      - name: Patch admin-web one-click separation button
+        if: matrix.name == 'web'
+        run: |
+          python3 - <<'EOF'
+          ROOT = ''
+
+          # 1) api/separation.ts: add batchStart
+          f = ROOT + 'packages/admin-web/src/api/separation.ts'
+          s = open(f, encoding='utf-8').read()
+          old_api = "  getTasks: (params?: SeparationTaskListParams): Promise<PaginatedResponse<SeparationTask>> =>"
+          assert s.count(old_api) == 1, 'separation.ts getTasks anchor not found or duplicated'
+          new_api = """  batchStart: (): Promise<{ enqueued: number; skipped: number; model: string }> =>
+              client
+                .post<ApiResponse<{ enqueued: number; skipped: number; model: string }>>('/separation/batch')
+                .then((res) => res.data.data),
+          """ + old_api
+          s = s.replace(old_api, new_api, 1)
+          open(f, 'w', encoding='utf-8', newline='\n').write(s)
+
+          # 2) pages/Dashboard.tsx: one-click batch separation on completeness card
+          f = ROOT + 'packages/admin-web/src/pages/Dashboard.tsx'
+          s = open(f, encoding='utf-8').read()
+
+          old_imp = "import { systemApi, type DashboardStats, type DashboardHistory, type ServicesHealth } from '../api/system';"
+          assert s.count(old_imp) == 1, 'Dashboard import anchor not found or duplicated'
+          s = s.replace(old_imp, old_imp + "\nimport { separationApi } from '../api/separation';", 1)
+
+          old_state = "  const [health, setHealth] = useState<ServicesHealth | null>(null);"
+          assert s.count(old_state) == 1, 'Dashboard state anchor not found or duplicated'
+          s = s.replace(
+              old_state,
+              old_state
+              + "\n  const [batchStarting, setBatchStarting] = useState(false);"
+              + "\n  const [batchMessage, setBatchMessage] = useState('');"
+              + "\n  const [batchError, setBatchError] = useState('');",
+              1,
+          )
+
+          old_memo = "  // AI 智能去重汇总：近 100 次任务聚合"
+          assert s.count(old_memo) == 1, 'Dashboard memo anchor not found or duplicated'
+          new_memo = """  const separationRemaining = useMemo(() => {
+              if (!stats) return 0;
+              return Math.max(
+                stats.songs.total - stats.songs.hasVocal,
+                stats.songs.total - stats.songs.hasInstrumental,
+                0,
+              );
+            }, [stats]);
+
+          """ + old_memo
+          s = s.replace(old_memo, new_memo, 1)
+
+          old_handler = "  const handleRefresh = () => {"
+          assert s.count(old_handler) == 1, 'Dashboard refresh handler anchor not found or duplicated'
+          new_handler = """  const handleBatchSeparation = async () => {
+              if (batchStarting) return;
+              setBatchStarting(true);
+              setBatchMessage('');
+              setBatchError('');
+              try {
+                const res = await separationApi.batchStart();
+                if (res.enqueued > 0) {
+                  setBatchMessage(
+                    `已加入分离队列 ${res.enqueued} 首${res.skipped > 0 ? `（跳过 ${res.skipped} 首）` : ''}，后台会按顺序自动处理。`,
+                  );
+                  const latest = await systemApi.getDashboard();
+                  setStats(latest);
+                  setUpdatedAt(new Date());
+                } else {
+                  setBatchMessage(
+                    res.skipped > 0
+                      ? `没有新的歌曲需要分离（${res.skipped} 首提交失败）。`
+                      : '没有需要分离的歌曲（已完成或已在队列中）。',
+                  );
+                }
+              } catch (err) {
+                setBatchError(err instanceof Error ? err.message : '一键分离提交失败');
+              } finally {
+                setBatchStarting(false);
+              }
+            };
+
+          """ + old_handler
+          s = s.replace(old_handler, new_handler, 1)
+
+          old_jsx = """                  <div className="rounded-md bg-paper-3 p-sm">
+                              <div className="text-xs text-ink-3">待复核</div>
+                              <div className="font-display text-ink">{stats.aiParse.needReview} 条</div>
+                            </div>
+                          </div>
+          """
+          assert s.count(old_jsx) == 1, 'Dashboard card anchor not found or duplicated'
+          new_jsx = old_jsx + """                <Button
+                            variant="primary"
+                            size="sm"
+                            className="w-full justify-center"
+                            loading={batchStarting}
+                            disabled={separationRemaining === 0}
+                            leftIcon={<Waves className="w-4 h-4" aria-hidden="true" />}
+                            onClick={handleBatchSeparation}
+                          >
+                            {separationRemaining > 0 ? `一键分离剩余 ${separationRemaining} 首` : '全部歌曲已分离'}
+                          </Button>
+                          <p className="text-xs text-ink-3">
+                            仅处理未生成人声/伴奏的歌曲，已完成的不会重复分离。
+                          </p>
+                          {batchMessage && <p className="text-xs text-success">{batchMessage}</p>}
+                          {batchError && <p className="text-xs text-danger">{batchError}</p>}
+          """
+          s = s.replace(old_jsx, new_jsx, 1)
+
+          open(f, 'w', encoding='utf-8', newline='\n').write(s)
+          print('admin-web dashboard one-click separation patched OK')
+          EOF
+
       - name: Build image
         run: |
           docker build \
