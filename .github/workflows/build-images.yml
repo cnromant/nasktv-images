@@ -2365,7 +2365,7 @@ jobs:
                 const st = await lyricsApi.batch({ fileType: 'audio' });
                 setLyricsBatch(st);
                 if (!st.running) {
-                  showToast('info', st.total === 0 ? '所有音频歌曲都已有歌词' : '批量补歌词已结束');
+                  showToast(st.total === 0 ? 'warning' : 'success', st.total === 0 ? '所有音频歌曲都已有歌词' : '批量补歌词已结束');
                 } else {
                   showToast('success', `开始为 ${st.total} 首缺歌词的音频歌曲自动匹配歌词`);
                 }
@@ -2383,7 +2383,7 @@ jobs:
               try {
                 const st = await lyricsApi.stopBatch();
                 setLyricsBatch(st);
-                showToast('info', '已请求停止，等待当前歌曲处理完成');
+                showToast('success', '已请求停止，等待当前歌曲处理完成');
               } catch {
                 showToast('error', '停止失败');
               }
