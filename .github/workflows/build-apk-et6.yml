@@ -72,8 +72,8 @@ jobs:
                   applicationId 'com.nasktv.tv'
                   minSdk 21
                   targetSdk 30
-                  versionCode 4
-                  versionName '1.2-et6'
+                  versionCode 5
+                  versionName '1.2-et6.2'
               }
               buildTypes {
                   release {
@@ -97,6 +97,7 @@ jobs:
               <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
               <application
                   android:label="@string/app_name"
+                  android:largeHeap="true"
                   android:icon="@drawable/ic_launcher_fg"
                   android:roundIcon="@drawable/ic_launcher_fg"
                   android:banner="@drawable/tv_banner"
@@ -130,7 +131,6 @@ jobs:
           import android.view.View;
           import android.view.WindowManager;
           import android.webkit.CookieManager;
-          import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
@@ -143,8 +143,9 @@ jobs:
 
           public class TvMainActivity extends Activity {
 
-              private static final String DEFAULT_URL = "http://192.168.10.20:8080/tv/";
+              private static final String DEFAULT_URL = "http://192.168.10.20:8080";
               private static final String PREFS = "nasktvtv";
+              private static final String PAGE_PATH = "/et6/";
 
               private WebView webView;
               private LinearLayout startScreen;
@@ -169,11 +170,14 @@ jobs:
 
                   SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
                   String saved = prefs.getString("server_url", "");
+                  String initial = normalizeServerUrl(saved);
+                  if (initial.isEmpty()) {
+                      initial = DEFAULT_URL;
+                  }
+                  addressInput.setText(initial);
                   if (!saved.isEmpty()) {
-                      addressInput.setText(saved);
                       connect();
                   } else {
-                      addressInput.setText(DEFAULT_URL);
                       goButton.requestFocus();
                   }
 
@@ -183,6 +187,28 @@ jobs:
                           connect();
                       }
                   });
+              }
+
+              private static String normalizeServerUrl(String raw) {
+                  String url = raw == null ? "" : raw.trim();
+                  if (url.isEmpty()) {
+                      return "";
+                  }
+                  if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                      url = "http://" + url;
+                  }
+                  while (url.endsWith("/")) {
+                      url = url.substring(0, url.length() - 1);
+                  }
+                  if (url.endsWith("/tv")) {
+                      url = url.substring(0, url.length() - 3);
+                  } else if (url.endsWith("/et6")) {
+                      url = url.substring(0, url.length() - 4);
+                  }
+                  while (url.endsWith("/")) {
+                      url = url.substring(0, url.length() - 1);
+                  }
+                  return url;
               }
 
               private int getChromeMajor() {
@@ -206,9 +232,9 @@ jobs:
 
               private void showWebViewInfo() {
                   int chrome = getChromeMajor();
-                  String info = "系统网页内核: " + (chrome > 0 ? "Chrome " + chrome : "未知");
-                  if (chrome > 0 && chrome < 66) {
-                      info += "（低于 66，页面可能白屏）";
+                  String info = "系统网页内核: " + (chrome > 0 ? "Chrome " + chrome : "未知") + "（已适配 Chrome 44 精简大屏页）";
+                  if (chrome > 0 && chrome < 37) {
+                      info += " · 内核过旧可能无法运行";
                   }
                   webviewInfo.setText(info);
               }
@@ -222,13 +248,19 @@ jobs:
                   s.setDomStorageEnabled(true);
                   s.setDatabaseEnabled(true);
                   s.setAllowFileAccess(true);
-                  s.setJavaScriptCanOpenWindowsAutomatically(true);
+                  s.setJavaScriptCanOpenWindowsAutomatically(false);
                   s.setSupportMultipleWindows(false);
                   s.setLoadsImagesAutomatically(true);
                   s.setUseWideViewPort(true);
                   s.setLoadWithOverviewMode(true);
                   s.setCacheMode(WebSettings.LOAD_DEFAULT);
                   s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setSupportZoom(false);
+                  s.setBuiltInZoomControls(false);
+                  try {
+                      s.setDisplayZoomControls(false);
+                  } catch (Throwable ignored) {
+                  }
                   if (Build.VERSION.SDK_INT >= 21) {
                       s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                       CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
@@ -237,16 +269,16 @@ jobs:
 
                   webView.setFocusable(true);
                   webView.setFocusableInTouchMode(true);
-                  webView.setBackgroundColor(0xFF14141F);
+                  webView.setBackgroundColor(0xFF050C13);
                   webView.setWebChromeClient(new WebChromeClient());
                   webView.setWebViewClient(new WebViewClient() {
                       @Override
                       public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                          String server = getSharedPreferences(PREFS, MODE_PRIVATE).getString("server_url", "");
+                          String server = normalizeServerUrl(getSharedPreferences(PREFS, MODE_PRIVATE).getString("server_url", ""));
                           if (url != null && url.startsWith("http") && !server.isEmpty()) {
                               try {
                                   java.net.URI target = new java.net.URI(url);
-                                  java.net.URI base = new java.net.URI(server);
+                                  java.net.URI base = new java.net.URI(server + PAGE_PATH);
                                   boolean sameServer = target.getHost() != null
                                           && target.getHost().equals(base.getHost())
                                           && effectivePort(target) == effectivePort(base);
@@ -259,30 +291,6 @@ jobs:
                               }
                           }
                           return false;
-                      }
-
-                      @Override
-                      public void onPageFinished(WebView view, final String url) {
-                          view.postDelayed(new Runnable() {
-                              @Override
-                              public void run() {
-                                  if (webView == null || webView.getVisibility() != View.VISIBLE) {
-                                      return;
-                                  }
-                                  webView.evaluateJavascript(
-                                          "(function(){var r=document.getElementById('root');return r?r.childElementCount:0;})()",
-                                          new ValueCallback<String>() {
-                                              @Override
-                                              public void onReceiveValue(String value) {
-                                                  if ("0".equals(value)) {
-                                                      Toast.makeText(TvMainActivity.this,
-                                                              "页面未渲染，可能系统网页内核过旧(Chrome " + getChromeMajor() + ")，需 Chrome 66 以上",
-                                                              Toast.LENGTH_LONG).show();
-                                                  }
-                                              }
-                                          });
-                              }
-                          }, 4000);
                       }
 
                       @Override
@@ -301,28 +309,48 @@ jobs:
               }
 
               private void connect() {
-                  String url = addressInput.getText().toString().trim();
+                  String url = normalizeServerUrl(addressInput.getText().toString());
                   if (url.isEmpty()) {
                       Toast.makeText(this, "请先填写服务器地址", Toast.LENGTH_SHORT).show();
                       return;
                   }
-                  if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                      url = "http://" + url;
-                  }
+                  addressInput.setText(url);
                   getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("server_url", url).apply();
                   startScreen.setVisibility(View.GONE);
                   webView.setVisibility(View.VISIBLE);
                   webView.requestFocus();
-                  webView.loadUrl(url);
+                  webView.loadUrl(url + PAGE_PATH);
               }
 
               @Override
               public boolean onKeyDown(int keyCode, KeyEvent event) {
-                  if (keyCode == KeyEvent.KEYCODE_MENU
-                          && webView != null && webView.getVisibility() == View.VISIBLE) {
-                      String js = "window.dispatchEvent(new KeyboardEvent('keydown',{key:'Menu',keyCode:82,bubbles:true}));";
-                      webView.evaluateJavascript(js, null);
-                      return true;
+                  if (webView != null && webView.getVisibility() == View.VISIBLE) {
+                      String js = null;
+                      if (keyCode == KeyEvent.KEYCODE_MENU) {
+                          js = "window.__et6Menu&&window.__et6Menu()";
+                      } else if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                              || keyCode == KeyEvent.KEYCODE_ENTER
+                              || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                              || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY
+                              || keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                          js = "window.__et6Toggle&&window.__et6Toggle()";
+                      } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                              || keyCode == KeyEvent.KEYCODE_MEDIA_NEXT) {
+                          js = "window.__et6Skip&&window.__et6Skip()";
+                      } else if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                          js = "window.__et6Restart&&window.__et6Restart()";
+                      } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                          js = "window.__et6Mode&&window.__et6Mode(1)";
+                      } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                          js = "window.__et6Mode&&window.__et6Mode(-1)";
+                      }
+                      if (js != null) {
+                          try {
+                              webView.evaluateJavascript(js, null);
+                          } catch (Throwable ignored) {
+                          }
+                          return true;
+                      }
                   }
                   return super.onKeyDown(keyCode, event);
               }
@@ -364,8 +392,6 @@ jobs:
                   super.onDestroy();
               }
           }
-          EOF
-
           cat > android/app/src/main/res/layout/activity_tv_main.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -450,7 +476,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">NAS-KTV 大屏版</string>
-              <string name="subtitle">电视大屏点歌系统 · 连接 NAS 后台（ET6 兼容版）</string>
+              <string name="subtitle">电视大屏点歌系统 · 连接 NAS 后台（ET6 Chrome 44 精简版）</string>
               <string name="address_hint">服务器地址，如 http://192.168.10.20:8080</string>
               <string name="go">连接大屏</string>
               <string name="tv_tip">默认已填好地址，按 OK 直接连接 · 需修改时按方向键上移后回车 · 首次连接后到管理后台「设备管理」授权本机</string>
@@ -542,23 +568,25 @@ jobs:
 
       - name: 整理 APK 文件
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk NAS-KTV-ET6-v1.2.apk
-          ls -la NAS-KTV-ET6-v1.2.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk NAS-KTV-ET6-v1.2.2.apk
+          ls -la NAS-KTV-ET6-v1.2.2.apk
 
       - name: 发布 APK 到 Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: apk-et6-v1.2
-          name: NAS-KTV ET6 兼容版 v1.2（Android 5.0+ / 班龙 ET6 功放）
+          tag_name: apk-et6-v1.2.2
+          name: NAS-KTV ET6 兼容版 v1.2.2（Chrome 44 精简大屏版）
           body: |
-            NAS-KTV 大屏客户端 v1.2 的 ET6 兼容版：最低支持 Android 5.0（API 21），
-            解决原电视版（minSdk 26）在班龙 ET6 等老安卓设备上无法安装的问题。
+            NAS-KTV ET6 兼容版 v1.2.2：针对班龙 ET6（Android 5.1 / WebView Chrome 44）专门修复打开后黑屏、无画面、自动退出的问题。
 
-            功能与电视版 v1.2 一致：横屏大屏界面、遥控器操作、菜单键唤出二维码、返回键回退。
-            ET6 专属优化：首次打开已预填服务器地址，按 OK 直接连接；启动页显示系统网页内核版本。
+            本版改为加载纯 ES5 编写的「精简大屏页」/et6/，不再依赖 Chrome 49+ 的 CSS 变量与 ES2020 语法。
+            需要配合新版 web 镜像（已内置 /et6/ 页面）。
+
+            功能：手机扫码点歌、MV/音频播放、歌词同步、原唱/伴奏/伴唱切换、遥控器控制、队列自动续播。
 
             使用方法：
-            1. 把 APK 拷进 U 盘，插到 ET6 的 USB 口，用文件管理器打开安装
-            2. 打开「NAS-KTV 大屏版」，默认地址 http://192.168.10.20:8080/tv/，按 OK 连接
+            1. 把 APK 拷进 U 盘，插到 ET6 的 USB 口，用文件管理器打开覆盖安装
+            2. 打开「NAS-KTV 大屏版」，默认地址 http://192.168.10.20:8080，按 OK 连接
             3. 到管理后台「设备管理」授权本机
-          files: NAS-KTV-ET6-v1.2.apk
+            4. 手机扫描屏幕二维码点歌
+          files: NAS-KTV-ET6-v1.2.2.apk
