@@ -392,6 +392,8 @@ jobs:
                   super.onDestroy();
               }
           }
+          EOF
+
           cat > android/app/src/main/res/layout/activity_tv_main.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
